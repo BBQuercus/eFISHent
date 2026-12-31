@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+**Results can change.** To repeat an earlier design or analysis, use a fresh `--output-dir`: the same command in the same directory reuses the old files.
+
+- **Intron probes**: `--target-regions intron` took its positions from the plus strand of the genome, and after the sequence was already reversed. Probes could bind exons. Exons are now located by comparing the sequence with the reference genome, for genes on both strands, exons of all isoforms are left out (a retained intron stays an intron), and no probe bridges two introns. The input must be the unspliced gene. If the introns are unknown or there are none (spliced sequence such as an NCBI download, gene not in the annotation, single exon), the run stops with an error; before, it designed exon probes. `both` warns if the sequence is not recognised as an unspliced gene
+- **Off-target count of `--analyze-probeset`**: for a target that is not in the genome (`--is-endogenous False`) one real hit per probe was subtracted. Probes without any hit counted as one hit, and partial matches counted as full ones
+- **Probes across an exon junction** have no place of their own in the genome, but one hit was always taken as that place. The place of the target in the genome is now located, and only a hit there is the probe's own; all others count, in the design (without transcriptome), with `--off-target-min-tm`, in the expression filter and in `--analyze-probeset`
+- **Gene IDs with a dot inside** (`SPAC212.01c`): everything after the first dot was cut off as a version, so neighbouring genes were mixed up
+- **`--mask-repeats`** had no effect on genomes with a description after the chromosome name (all Ensembl files)
+- **"BLAST verification" in the report**: it was shown as passed when the check had not run (default settings with a transcriptome)
+- **`--off-target-min-tm`**: the genome filter compared some hits with the wrong strand or a shifted position
+- **Probe spacing and similarity**: the swap to a probe with a better Tm ignored `--spacing` and `--sequence-similarity`, and the similarity filter could remove the wrong probe of a pair
+- **Expression**: the expression filter counted the target's own place in the genome as an off-target, and tab-separated `.txt` count tables gave no expression risk in the report
+- **Lower-case and unknown bases**: lower-case target sequences are read like upper-case ones, and no probe contains an N
+- **Accessibility scores** fold the RNA and not its reverse complement
+- **Exit code**: a design that fails now exits with 1 (before: 0)
+- **`--update` on Debian and Ubuntu**: the installer runs with `bash`, `sh` could not run it
 - **Checksums for pre-built genomes**: `--genome` / `--download-genome` now check every downloaded file against the SHA256 in the genome's `metadata.json`. On a mismatch the download stops with an error and the bad files are deleted, so the next run downloads them again. A file without a checksum entry is kept with a warning. A supplemental `genome_<k>.jf` that fails its checksum is deleted and the index is built locally.
 
 ## v0.0.19

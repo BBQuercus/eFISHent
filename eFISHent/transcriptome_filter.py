@@ -24,6 +24,7 @@ import pandas as pd
 
 from . import util
 from .config import GeneralConfig, ProbeConfig
+from .off_target_genes import add_annotated_names, name_pattern, strip_version
 
 # Sensitivity settings shared by the filter and the final-probe report.
 # With fewer reported targets, short perfect matches (e.g. 16 nt, e~1) outrank
@@ -161,11 +162,6 @@ def _read_blast_hits(blast_out: str) -> pd.DataFrame:
     return df_blast
 
 
-def _name_pattern(name: str) -> str:
-    """Regex matching name as a delimited token of a subject ID."""
-    return rf"(?:^|[|_\-.\s]){re.escape(name)}(?:$|[|_\-.\s])"
-
-
 def _clean_gene_name(name: str) -> str:
     """Strip common suffixes and species codes from a gene name.
 
@@ -205,7 +201,7 @@ class SelfHitMatcher:
         sid_lower = sseqid.lower()
         if self._matches_name(sid_lower):
             return True
-        base = sid_lower.split(".")[0]
+        base = strip_version(sid_lower)
         return sid_lower in self.transcript_ids or base in self.transcript_ids
 
 
@@ -520,7 +516,7 @@ class TranscriptomeFiltering(luigi.Task):
         if cli_gene_name:
             names.append(cli_gene_name)
         is_self_hit = SelfHitMatcher(
-            [_name_pattern(name) for name in names], self_transcript_ids, cli_gene_name
+            [name_pattern(name) for name in names], self_transcript_ids, cli_gene_name
         )
 
         phantom_self = _phantom_self_transcripts(df_blast, n_probes, is_self_hit)
@@ -536,7 +532,7 @@ class TranscriptomeFiltering(luigi.Task):
         """Map transcripts to genes with the GTF and find the target's transcripts.
 
         Returns the transcript-to-gene mapping and the lowercase IDs of all
-        transcripts whose gene is one of search_names (both empty without GTF).
+        transcripts whose gene has one of search_names as name or ID (both empty without GTF).
         """
         self_transcript_ids: set[str] = set()
         tx_map: dict[str, str] = {}
@@ -547,6 +543,7 @@ class TranscriptomeFiltering(luigi.Task):
             from .gene_annotation import build_transcript_gene_map
 
             tx_map = build_transcript_gene_map(gtf_path)
+            search_names = add_annotated_names(search_names, tx_map)
             self_transcript_ids.update(
                 tid.lower() for tid, gname in tx_map.items()
                 if gname.lower() in search_names
@@ -566,7 +563,7 @@ class TranscriptomeFiltering(luigi.Task):
         Per off-target gene, the likeliest-bound hit counts; summed over genes.
         """
         df_ot["gene"] = [
-            tx_map.get(sid, tx_map.get(sid.split(".")[0], sid)) for sid in df_ot["sseqid"]
+            tx_map.get(sid, tx_map.get(strip_version(sid), sid)) for sid in df_ot["sseqid"]
         ]
         df_ot["weight"] = binding_weight(df_ot["tm"].values)
         burden = (

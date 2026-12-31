@@ -357,3 +357,6 @@ def main():
 
     if tasks[-1].complete():
         _report_completion(tasks[-1], args, logger, duration)
+    else:
+        # Luigi has printed the reason; scripts and job queues need the exit code
+        sys.exit(1)

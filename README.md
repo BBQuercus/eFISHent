@@ -246,7 +246,7 @@ The `HASH` is a unique identifier based on the parameters used — rerunning wit
 |--------|-------------|
 | `name` | Probe identifier |
 | `sequence` | Probe nucleotide sequence |
-| `start`, `end` | Position along the target gene |
+| `start`, `end` | Position on the reverse complement of the target (with the default `--is-plus-strand True`), so 0 is the 3' end of the RNA |
 | `length` | Probe length in nucleotides |
 | `GC` | GC content (%) |
 | `TM` | Predicted melting temperature (deg C) |
@@ -321,7 +321,7 @@ efishent \
 | `--filter-low-complexity` | Filter dinucleotide repeats and low entropy regions |
 | `--filter-g-quadruplex` | Filter G-quadruplex motifs in target |
 | `--max-deltag` | Secondary structure free energy threshold |
-| `--target-regions` | Target region: `exon` (default), `intron`, `both`, `cds-only`, `utr-only` |
+| `--target-regions` | Target region: `exon` (default), `intron`, `both`. The last two need the unspliced gene as `--sequence-file`; `intron` also needs genome and annotation, and stops if it finds no introns |
 | `--accessibility-scoring` | Score target RNA accessibility via RNA folding |
 | `--optimization-method` | `greedy` (default, fast) or `optimal` (MILP, max coverage) |
 | `--optimization-time-limit` | Time limit in seconds for optimal solver |

@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+from collections.abc import Iterable
 
 import pandas as pd
 
@@ -12,6 +13,7 @@ from .off_target_genes import (
 from .off_target_genes import (
     map_transcript_to_gene as map_transcript_to_gene,
 )
+from .off_target_genes import strip_version
 
 logger = logging.getLogger("custom-logger")
 
@@ -64,15 +66,18 @@ def build_transcript_gene_map(gtf_path: str) -> dict[str, str]:
     return mapping
 
 
-def _add_transcript(mapping: dict[str, str], tid: str, gname: str) -> None:
-    """Map a transcript ID and its unversioned base ID to a gene name.
+def _transcript_map(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Map transcript IDs to gene names.
 
-    Versioned IDs (ENST00000123456.1 -> gene) are also mapped without version.
+    Versioned IDs (ENST00000123456.1 -> gene) are also mapped without version,
+    unless transcripts of several genes share that name.
     """
-    mapping[tid] = gname
-    base_id = tid.split(".")[0]
-    if base_id != tid:
-        mapping[base_id] = gname
+    mapping = {tid: gname for tid, gname in pairs if tid and gname}
+    genes_of: dict[str, set[str]] = {}
+    for tid, gname in mapping.items():
+        genes_of.setdefault(strip_version(tid), set()).add(gname)
+    unversioned = {base: genes.pop() for base, genes in genes_of.items() if len(genes) == 1}
+    return unversioned | mapping
 
 
 def _string_pairs(df: pd.DataFrame, key_col: str, value_col: str) -> list[tuple[str, str]]:
@@ -90,16 +95,17 @@ def _parse_parquet_gtf(parquet_path: str) -> dict[str, str]:
     columns = set(df.columns)
 
     name_col = "gene_name" if "gene_name" in columns else "gene_id"
+    if {"gene_id", "gene_name"} <= columns:
+        # Many annotated genes have no name; their transcripts go by the gene ID
+        df["gene_name"] = df["gene_name"].astype(object).fillna(df["gene_id"].astype(object))
     if {"transcript_id", name_col} <= columns:
-        for tid, gname in _string_pairs(df, "transcript_id", name_col):
-            if tid and gname:
-                _add_transcript(mapping, tid, gname)
+        mapping = _transcript_map(_string_pairs(df, "transcript_id", name_col))
 
     # Also build gene_id -> gene_name mapping
     if {"gene_id", "gene_name"} <= columns:
         for gid, gname in _string_pairs(df, "gene_id", "gene_name"):
             if gid and gname and gid != gname:
-                mapping[gid] = gname
+                mapping[gid] = mapping[strip_version(gid)] = gname
 
     return mapping
 
@@ -121,7 +127,7 @@ def _parse_raw_gtf(gtf_path: str) -> dict[str, str]:
     """Parse a raw GTF file for transcript->gene mapping."""
     import gzip
 
-    mapping: dict[str, str] = {}
+    pairs = []
 
     opener = gzip.open if gtf_path.endswith(".gz") else open
     with opener(gtf_path, "rt") as f:  # type: ignore
@@ -133,6 +139,6 @@ def _parse_raw_gtf(gtf_path: str) -> dict[str, str]:
                 continue
             pair = _transcript_and_gene(fields[8])
             if pair is not None:
-                _add_transcript(mapping, *pair)
+                pairs.append(pair)
 
-    return mapping
+    return _transcript_map(pairs)

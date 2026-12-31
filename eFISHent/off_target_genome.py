@@ -1,18 +1,23 @@
 """Off-target filters for alignments based on the reference genome sequence."""
 
 import bisect
+import copy
 import logging
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 
 import Bio.Seq
+import Bio.SeqIO
 import pandas as pd
 import pysam
 
 from . import constants, util
 from .basic_filtering import compute_off_target_tm
 from .config import GeneralConfig, ProbeConfig
+from .own_site import Anchor, find_gene, find_own_sites, tile_step, tile_target
 
 
 class GenomeOffTargetFilterMixin:
@@ -25,6 +30,10 @@ class GenomeOffTargetFilterMixin:
     is_endogenous: bool
     max_off_targets: int
     off_target_min_tm: float
+    fname_fasta: str
+    fname_target: str = ""  # target sequence in the direction of the probes
+    _gene: list[Anchor] | None = None  # place of the target in the genome
+    _is_in_genome = True
 
     def _run_dustmasker(self) -> str:
         """Run dustmasker on the reference genome and cache results."""
@@ -68,7 +77,8 @@ class GenomeOffTargetFilterMixin:
                 if line.startswith(">"):
                     if current_chrom and starts:
                         masked[current_chrom] = (starts, ends)
-                    current_chrom = line[1:].strip()
+                    # The aligner names a chromosome by the first word of its header
+                    current_chrom = line[1:].split()[0]
                     starts, ends = [], []
                 elif " - " in line:
                     parts = line.split(" - ")
@@ -125,7 +135,6 @@ class GenomeOffTargetFilterMixin:
         self,
         genome: pysam.FastaFile,
         hit: pd.Series,
-        probe_seq: str,
         na: float,
         formamide: float,
     ) -> bool:
@@ -133,21 +142,65 @@ class GenomeOffTargetFilterMixin:
 
         Hits whose genomic target sequence cannot be fetched count as significant.
         """
-        chrom = hit["rname"]
-        pos = int(hit["pos"]) - 1  # SAM is 1-based, pysam is 0-based
-        hit_len = len(hit["seq"])
-        is_reverse = hit["flag"] == constants.SAM_FLAG_REVERSE
-
+        # SAM gives position and sequence in reference direction, and the position of
+        # the first aligned base: step back over clipped bases to compare full length
+        clipped = re.match(r"(\d+)S", hit["cigar"])
+        start = int(hit["pos"]) - 1 - (int(clipped.group(1)) if clipped else 0)
+        probe_seq = hit["seq"].upper()
         try:
-            target_seq = genome.fetch(chrom, pos, pos + hit_len).upper()
+            target_seq = genome.fetch(
+                hit["rname"], max(start, 0), start + len(probe_seq)
+            ).upper()
         except (ValueError, KeyError):
             return True
-
-        if is_reverse:
-            target_seq = str(Bio.Seq.Seq(target_seq).reverse_complement())
+        # Bases of the probe that hang over a chromosome end pair with nothing
+        if start < 0:
+            target_seq = "N" * -start + target_seq
+        target_seq = target_seq.ljust(len(probe_seq), "N")
+        if int(hit["flag"]) & constants.SAM_FLAG_REVERSE:
+            probe_seq = Bio.Seq.reverse_complement(probe_seq)
+            target_seq = Bio.Seq.reverse_complement(target_seq)
 
         tm = compute_off_target_tm(probe_seq, target_seq, na, formamide)
         return tm >= self.off_target_min_tm
+
+    def _align(self, fasta: str, sam: str) -> pd.DataFrame:
+        """Align sequences like probes and return their (nearly) full-length hits."""
+        task = copy.copy(self)
+        task.fname_fasta, task.fname_sam = fasta, sam
+        threads = GeneralConfig().threads
+        if self.aligner == "bowtie2":
+            task.align_probes_bowtie2(threads=threads)
+        else:
+            task.align_probes(threads=threads)
+        df = self.parse_raw_pysam(pysam.view(sam, "--exclude-flags", "4"))
+        return self._drop_partial_alignments(df)
+
+    def _own_sites(self, df_sam: pd.DataFrame) -> pd.Series:
+        """Mark the hits that are the probe's own place in the genome.
+
+        Without the target sequence (fname_target) the first hit of every
+        endogenous probe counts as such.
+        """
+        if not self.is_endogenous or df_sam.empty:
+            return pd.Series(False, index=df_sam.index)
+        if not self.fname_target:
+            return ~df_sam["qname"].duplicated()
+        target = str(Bio.SeqIO.read(self.fname_target, "fasta").seq)
+        if self._gene is None:
+            self._gene, tiles = [], tile_target(target)
+            if tiles:
+                with tempfile.TemporaryDirectory() as folder:
+                    fasta = os.path.join(folder, "tiles.fasta")
+                    with open(fasta, "w") as f:
+                        f.writelines(f">{n}\n{s}\n" for n, s in tiles.items())
+                    df_tiles = self._align(fasta, os.path.join(folder, "tiles.sam"))
+                self._is_in_genome = not df_tiles.empty
+                self._gene = find_gene(df_tiles, tile_step(target))
+        if not self._is_in_genome:
+            return pd.Series(False, index=df_sam.index)
+        probes = {seq.id: str(seq.seq) for seq in Bio.SeqIO.parse(self.fname_fasta, "fasta")}
+        return find_own_sites(df_sam, probes, target, self._gene)
 
     def filter_thermodynamic_off_targets(
         self, df_sam: pd.DataFrame, df_pre_count: pd.DataFrame
@@ -187,19 +240,18 @@ class GenomeOffTargetFilterMixin:
 
         na = ProbeConfig().na_concentration
         formamide = ProbeConfig().formamide_concentration
-        max_allowed = self.max_off_targets + (1 if self.is_endogenous else 0)
+        with_own_site = set(df_pre_count.loc[self._own_sites(df_pre_count), "qname"])
         rescued = []
 
         for probe_name in removed_probes:
             hits = df_pre_count[df_pre_count["qname"] == probe_name]
-            probe_seq = hits.iloc[0]["seq"]
 
             # Evaluate each off-target hit (skip self-hit for endogenous)
             significant_count = sum(
-                self._is_significant_off_target(genome, hit, probe_seq, na, formamide)
+                self._is_significant_off_target(genome, hit, na, formamide)
                 for _, hit in hits.iterrows()
             )
-            if significant_count <= max_allowed:
+            if significant_count <= self.max_off_targets + (probe_name in with_own_site):
                 rescued.append(probe_name)
 
         genome.close()

@@ -1,0 +1,435 @@
+"""Full runs on a small invented genome where the right answer is known by construction.
+
+The genome is random sequence with two spliced genes (PLUSG on the plus strand, MINUSG on
+the minus strand) and FOREIGN, a gene that is not in the genome. Each test plants the
+off-target sites it needs, so every count and every position can be checked exactly.
+"""
+
+import os
+import random
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+_DEPS = os.path.expanduser("~/.local/efishent/deps/bin")
+_PATH = f"{_DEPS}{os.pathsep}{os.environ.get('PATH', '')}"
+_TOOLS = ("bowtie2", "bowtie2-build", "jellyfish", "blastn", "makeblastdb")
+
+pytestmark = pytest.mark.skipif(
+    not all(shutil.which(tool, path=_PATH) for tool in _TOOLS),
+    reason="needs bowtie2, jellyfish and BLAST+",
+)
+
+EXONS = [(0, 150), (330, 450), (500, 620), (670, 800)]  # half-open, sense direction
+GENE_LENGTH = 800
+PLUS_START = 5_000  # 0-based position of PLUSG on chrA
+MINUS_START = 15_000  # 0-based position of MINUSG on chrA
+PLANT_START = 4_000  # 0-based position on chrB where tests plant off-target sites
+
+# Few candidates, because folding each of them takes most of the time of a run
+FAST = ("--min-length", 21, "--max-length", 21, "--min-gc", 45, "--max-gc", 55)
+
+
+def revcomp(seq: str) -> str:
+    return seq.translate(str.maketrans("ACGTacgt", "TGCAtgca"))[::-1]
+
+
+def random_dna(rng: random.Random, length: int) -> str:
+    """Random sequence without runs of 4 equal bases, so most windows make valid probes."""
+    seq = ""
+    while len(seq) < length:
+        base = rng.choice("ACGT")
+        if seq[-3:] != base * 3:
+            seq += base
+    return seq
+
+
+def splice(gene: str) -> str:
+    return "".join(gene[start:end] for start, end in EXONS)
+
+
+@dataclass
+class World:
+    """The invented genome; sequences of the genes are in sense direction."""
+
+    path: Path
+    chroms: dict[str, str]
+    plus: str
+    minus: str
+    foreign: str
+
+    def plant(self, seq: str, offset: int = 0) -> None:
+        """Replace a piece of chrB, far away from both genes, with seq."""
+        start = PLANT_START + offset
+        chrom = self.chroms["chrB"]
+        self.chroms["chrB"] = chrom[:start] + seq + chrom[start + len(seq) :]
+
+    def fasta(self, name: str, records: dict[str, str]) -> Path:
+        path = self.path / name
+        path.write_text("".join(f">{key}\n{seq}\n" for key, seq in records.items()))
+        return path
+
+    def gtf(self, extra: str = "") -> Path:
+        lines = []
+        for name, start, strand in (
+            ("PLUSG", PLUS_START, "+"),
+            ("MINUSG", MINUS_START, "-"),
+        ):
+            ids = f'gene_id "ID_{name}00001"; gene_name "{name}"; gene_biotype "protein_coding";'
+            tx = f'{ids} transcript_id "TX_{name}";'
+            exons = EXONS
+            if strand == "-":
+                exons = [(GENE_LENGTH - end, GENE_LENGTH - begin) for begin, end in EXONS]
+            rows = [("gene", 0, GENE_LENGTH, ids), ("transcript", 0, GENE_LENGTH, tx)]
+            rows += [
+                ("exon", begin, end, f'{tx} exon_number "{n}";')
+                for n, (begin, end) in enumerate(sorted(exons, reverse=strand == "-"), 1)
+            ]
+            lines += [
+                f"chrA\ttest\t{kind}\t{start + begin + 1}\t{start + end}\t.\t{strand}\t.\t{attrs}"
+                for kind, begin, end, attrs in rows
+            ]
+        path = self.path / "genome.gtf"
+        path.write_text("\n".join(lines) + "\n" + extra)
+        return path
+
+    def run(self, *args: object, ok: bool = True) -> subprocess.CompletedProcess:
+        """Run efishent on this genome in the world's folder."""
+        genome = self.fasta("genome.fa", self.chroms)
+        cmd = [sys.executable, "-m", "eFISHent", "--reference-genome", genome, "--threads", 1, *args]
+        result = subprocess.run(
+            [str(part) for part in cmd],
+            cwd=self.path,
+            env={**os.environ, "PATH": _PATH, "COLUMNS": "200"},
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        assert (result.returncode == 0) == ok, result.stdout + result.stderr
+        return result
+
+    def design(self, name: str, seq: str, *args: object) -> pd.DataFrame:
+        """Design probes against seq and return the final probe table."""
+        self.run("--sequence-file", self.fasta(f"{name}.fasta", {name: seq}), *FAST, *args)
+        (table,) = [f for f in self.path.glob(f"{name}_*.csv") if not f.stem.endswith("_counts")]
+        return pd.read_csv(table)
+
+    def candidates_after_alignment(self) -> list[str]:
+        """Sequences that passed the off-target count (run with --save-intermediates)."""
+        (fasta,) = self.path.glob("*_aligned.fasta")
+        return fasta.read_text().split("\n")[1::2]
+
+
+@pytest.fixture
+def world(tmp_path) -> World:
+    rng = random.Random(1)
+    plus, minus = random_dna(rng, GENE_LENGTH), random_dna(rng, GENE_LENGTH)
+    chrom_a = random_dna(rng, 25_000)
+    for start, seq in ((PLUS_START, plus), (MINUS_START, revcomp(minus))):
+        chrom_a = chrom_a[:start] + seq + chrom_a[start + GENE_LENGTH :]
+    chroms = {"chrA": chrom_a, "chrB": random_dna(rng, 15_000)}
+    return World(tmp_path, chroms, plus, minus, random_dna(rng, 600))
+
+
+def sites(gene: str, probes: pd.DataFrame) -> list[tuple[int, int]]:
+    """Where each probe binds on the sense strand of gene; fails if it binds nowhere."""
+    found = []
+    for probe in probes["sequence"]:
+        start = gene.find(revcomp(probe))
+        assert start >= 0, f"{probe} is not complementary to one piece of the gene"
+        found.append((start, start + len(probe)))
+    return found
+
+
+def touches_exon(site: tuple[int, int]) -> bool:
+    return any(site[0] < end and start < site[1] for start, end in EXONS)
+
+
+@pytest.mark.parametrize(
+    "gene, fasta_is_sense",
+    [("plus", True), ("plus", False), ("minus", True), ("minus", False)],
+)
+def test_intron_probes_bind_only_introns(world, gene, fasta_is_sense):
+    """No intron probe may touch an exon or bridge two introns, whatever the strand."""
+    sense = getattr(world, gene)
+    probes = world.design(
+        f"{gene}g".upper(),
+        sense if fasta_is_sense else revcomp(sense),
+        "--is-plus-strand", fasta_is_sense,
+        "--target-regions", "intron",
+        "--reference-annotation", world.gtf(),
+    )
+    assert len(probes) >= 5
+    assert [site for site in sites(sense, probes) if touches_exon(site)] == []
+
+
+def test_intron_probes_avoid_the_exons_of_every_isoform(world):
+    """An exon that only a second transcript has is no intron; a retained intron is one."""
+    second = (190, 300)
+    exons = [second, (450, 620)]
+    extra = "".join(
+        f'chrA\ttest\texon\t{PLUS_START + start + 1}\t{PLUS_START + end}\t.\t+\t.\t'
+        'gene_id "ID_PLUSG00001"; gene_name "PLUSG"; transcript_id "TX_SECOND";\n'
+        for start, end in exons
+    )
+    probes = world.design(
+        "PLUSG", world.plus,
+        "--target-regions", "intron", "--reference-annotation", world.gtf(extra),
+    )
+    found = sites(world.plus, probes)
+    assert [s for s in found if touches_exon(s) or (s[0] < second[1] and second[0] < s[1])] == []
+    assert [s for s in found if 450 <= s[0] < 500]
+
+
+def test_gene_with_flanks_has_the_same_introns(world):
+    chrom = world.chroms["chrA"]
+    probes = world.design(
+        "PLUSG", chrom[PLUS_START - 60 : PLUS_START + GENE_LENGTH + 40],
+        "--target-regions", "intron", "--reference-annotation", world.gtf(),
+    )
+    assert len(probes) >= 5
+    assert [site for site in sites(world.plus, probes) if touches_exon(site)] == []
+
+
+@pytest.mark.parametrize("piece", ["mRNA", "one exon"])
+def test_sequence_without_introns_stops_intron_mode(world, piece):
+    """An mRNA (what NCBI returns) must stop the run instead of giving exon probes."""
+    seq = splice(world.plus) if piece == "mRNA" else world.plus[: EXONS[0][1]]
+    world.run(
+        "--sequence-file", world.fasta("PLUSG.fasta", {"PLUSG": seq}),
+        "--target-regions", "intron",
+        "--reference-annotation", world.gtf(),
+        ok=False,
+    )
+    assert list(world.path.glob("PLUSG_*.csv")) == []
+
+
+@pytest.mark.parametrize("aligner", ["bowtie2", "bowtie"])
+def test_analysis_counts_every_site_of_a_foreign_probe(world, aligner):
+    """A foreign gene has no own place in the genome, so each planted site counts."""
+    if aligner == "bowtie" and not shutil.which("bowtie", path=_PATH):
+        pytest.skip("needs bowtie")
+    targets = [world.foreign[start : start + 22] for start in (20, 60, 100)]
+    world.plant(targets[1])
+    world.plant(targets[2], offset=1_000)
+    world.plant(revcomp(targets[2]), offset=2_000)
+    probes = world.fasta(
+        "probes.fasta", {f"sites{n}": revcomp(seq) for n, seq in enumerate(targets)}
+    )
+    world.run(
+        "--sequence-file", world.fasta("FOREIGN.fasta", {"FOREIGN": world.foreign}),
+        "--analyze-probeset", probes,
+        "--is-endogenous", False,
+        "--aligner", aligner,
+    )
+    table = pd.read_csv(world.path / "probes_analysis.csv").set_index("name")
+    assert table["off_targets"].to_dict() == {"sites0": 0, "sites1": 1, "sites2": 2}
+
+
+def test_analysis_does_not_count_the_own_site(world):
+    """A probe of a gene in the genome has its own site plus the planted ones."""
+    mrna = splice(world.plus)
+    junction = EXONS[0][1]
+    # The last probe binds across an exon junction, so the genome has no own site for it
+    targets = [mrna[start : start + 22] for start in (20, 60, junction - 16)]
+    world.plant(targets[1])
+    world.plant(targets[2], offset=1_000)
+    probes = world.fasta(
+        "probes.fasta", {f"sites{n}": revcomp(seq) for n, seq in enumerate(targets)}
+    )
+    world.run(
+        "--sequence-file", world.fasta("PLUSG.fasta", {"PLUSG": mrna}),
+        "--analyze-probeset", probes,
+    )
+    table = pd.read_csv(world.path / "probes_analysis.csv").set_index("name")
+    assert table["off_targets"].to_dict() == {"sites0": 0, "sites1": 1, "sites2": 1}
+
+
+@pytest.mark.parametrize("target", ["tagged", "fusion", "circular"])
+def test_target_in_pieces_keeps_its_probes(world, target):
+    """Every piece binds at its own place, even if the genome has no place for the whole."""
+    plus, minus = world.plus[:300], world.minus[:400]
+    pieces = {
+        "tagged": [plus, "GATTACAGATCCGTAATCGCTAGGCTTAAC", world.plus[300:]],
+        "fusion": [plus, minus],
+        "circular": [world.plus[400:700], world.plus[100:400]],
+    }[target]
+    world.design("PLUSG", "".join(pieces), "--max-kmers", 100, "--save-intermediates", True)
+    (basic,) = world.path.glob("*_basic.fasta")
+    before = {revcomp(probe) for probe in basic.read_text().split("\n")[1::2]}
+    after = {revcomp(probe) for probe in world.candidates_after_alignment()}
+    for piece in (pieces[0], pieces[-1]):
+        inside = {site for site in before if site in piece}
+        assert inside
+        assert len(inside & after) >= 0.9 * len(inside)  # chance hits remove a few
+
+
+@pytest.mark.parametrize("length", [30, 100])
+def test_design_counts_the_only_site_of_a_junction_probe(world, length):
+    """The one place in the genome that such a probe binds is an off-target.
+
+    100 bases stand for a processed pseudogene.
+    """
+    mrna = splice(world.plus)
+    copy = mrna[EXONS[0][1] - length // 2 : EXONS[0][1] + length // 2]
+    world.plant(copy)
+    world.design("PLUSG", mrna, "--max-kmers", 100, "--save-intermediates", True)
+    candidates = world.candidates_after_alignment()
+    assert candidates
+    assert [probe for probe in candidates if revcomp(probe) in copy] == []
+
+
+def test_report_claims_no_check_that_did_not_run(world):
+    """The genome BLAST check is skipped when the transcriptome decides; so is its line."""
+    transcripts = {"TX_PLUSG": splice(world.plus), "TX_MINUSG": splice(world.minus)}
+    args = [
+        "--sequence-file", world.fasta("PLUSG.fasta", {"PLUSG": splice(world.plus)}),
+        *FAST,
+    ]
+    with_genome_check = world.run(*args)
+    assert "probes verified" in with_genome_check.stdout
+    skipped = world.run(
+        *args,
+        "--reference-annotation", world.gtf(),
+        "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
+    )
+    assert "BLAST Verification" not in skipped.stdout
+
+
+@pytest.mark.parametrize("gene", ["plus", "minus"])
+@pytest.mark.parametrize("plant_sense", [True, False])
+def test_tm_rescue_keeps_no_probe_with_a_stable_off_target(world, gene, plant_sense):
+    """--off-target-min-tm may only rescue probes whose off-target would melt.
+
+    Looks at the candidates after the alignment, because a later BLAST check removes most
+    of the wrong ones from the final table.
+    """
+    sense = splice(getattr(world, gene))
+    stable, weak = sense[20:120], sense[200:300]
+    # Changed bases every 7 nt leave a duplex that melts below 45 degrees
+    swap = {"A": "C", "C": "A", "G": "T", "T": "G"}
+    weak_copy = "".join(swap[base] if i % 7 == 3 else base for i, base in enumerate(weak))
+    for copy, offset in ((stable, 0), (weak_copy, 1_000)):
+        world.plant(copy if plant_sense else revcomp(copy), offset)
+    world.design(
+        f"{gene}g".upper(), sense,
+        "--max-kmers", 100, "--off-target-min-tm", 45, "--save-intermediates", True,
+    )
+    targets = [revcomp(probe) for probe in world.candidates_after_alignment()]
+    assert [target for target in targets if target in stable] == []
+    assert [target for target in targets if target in weak]
+
+
+def test_letter_case_of_the_sequence_does_not_matter(world):
+    """Soft-masked (lowercase) FASTA files describe the same gene."""
+    upper = world.design("UPPER", splice(world.plus), "--filter-low-complexity", True)
+    lower = world.design("LOWER", splice(world.plus).lower(), "--filter-low-complexity", True)
+    assert lower["sequence"].tolist() == upper["sequence"].tolist()
+
+
+def test_no_probe_contains_an_unknown_base(world):
+    """An N in the target has no complement that can be ordered."""
+    seq = splice(world.plus)
+    seq = "".join("N" if i % 40 == 30 else base for i, base in enumerate(seq))
+    probes = world.design("PLUSG", seq)
+    assert len(probes) >= 5
+    assert not probes["sequence"].str.upper().str.contains("N").any()
+
+
+def _count_table(world: World, plus: float, minus: float, anti: float = 0) -> Path:
+    path = world.path / "counts.txt"
+    path.write_text(f"gene_id\ttpm\nID_PLUSG00001\t{plus}\nID_MINUSG00001\t{minus}\nID_ANTI\t{anti}\n")
+    return path
+
+
+@pytest.mark.parametrize("name", ["PLUSG", "PLUSG_cds"])
+def test_own_expression_does_not_remove_probes(world, name):
+    """The own site is no off-target, also where an expressed antisense gene overlaps it."""
+    antisense = (
+        f"chrA\ttest\tgene\t{PLUS_START - 100}\t{PLUS_START + 1_000}\t.\t-\t.\t"
+        'gene_id "ID_ANTI"; gene_name "ANTI"; transcript_id "TX_ANTI"; exon_number "1";\n'
+    )
+    annotation = world.gtf(antisense)
+    probes = world.design(
+        name,
+        splice(world.plus),
+        "--reference-annotation", annotation,
+        "--encode-count-table", _count_table(world, plus=1000, minus=1, anti=900),
+        "--max-expression-percentage", 100,
+    )
+    assert len(probes) >= 5
+
+
+def test_expression_filter_removes_hits_in_an_expressed_gene(world):
+    """With off-targets allowed, a site in a highly expressed gene still disqualifies."""
+    window = (20, 120)
+    chrom = world.chroms["chrA"]
+    start = MINUS_START + 100
+    copy = splice(world.plus)[slice(*window)]
+    world.chroms["chrA"] = chrom[:start] + copy + chrom[start + len(copy) :]
+    probes = world.design(
+        "PLUSG",
+        splice(world.plus),
+        "--reference-annotation", world.gtf(),
+        "--encode-count-table", _count_table(world, plus=1000, minus=900),
+        "--max-off-targets", 1,
+        "--max-kmers", 100,
+        "--max-expression-percentage", 100,
+    )
+    found = sites(splice(world.plus), probes)
+    assert found
+    assert not [s for s in found if s[0] >= window[0] and s[1] <= window[1]]
+
+
+def test_expression_filter_sees_a_gene_inside_an_intron(world):
+    """A hit in an expressed gene counts also where that gene lies inside the target."""
+    window = (20, 120)
+    copy = splice(world.plus)[slice(*window)]
+    start = PLUS_START + EXONS[0][1] + 40  # in the first intron
+    chrom = world.chroms["chrA"]
+    world.chroms["chrA"] = chrom[:start] + copy + chrom[start + len(copy) :]
+    nested = (
+        f"chrA\ttest\tgene\t{start - 10}\t{start + 110}\t.\t+\t.\t"
+        'gene_id "ID_ANTI"; gene_name "NESTED"; transcript_id "TX_N"; exon_number "1";\n'
+    )
+    probes = world.design(
+        "PLUSG",
+        splice(world.plus),
+        "--reference-annotation", world.gtf(nested),
+        "--encode-count-table", _count_table(world, plus=1000, minus=1, anti=900),
+        "--max-off-targets", 1,
+        "--max-kmers", 100,
+        "--max-expression-percentage", 100,
+    )
+    found = sites(splice(world.plus), probes)
+    assert found
+    assert not [s for s in found if s[0] >= window[0] and s[1] <= window[1]]
+
+
+def test_count_table_gives_the_report_an_expression_risk(world):
+    """A tab-separated .txt table with versioned IDs works in the report as in the filter."""
+    copy = splice(world.plus)[20:120]
+    minus = splice(world.minus)
+    transcripts = {
+        "TX_PLUSG": splice(world.plus),
+        "TX_MINUSG": minus[:200] + copy + minus[300:],
+    }
+    counts = _count_table(world, plus=1, minus=900)
+    counts.write_text(counts.read_text().replace("ID_MINUSG00001", "ID_MINUSG00001.3"))
+    probes = world.design(
+        "PLUSG",
+        splice(world.plus),
+        "--reference-annotation", world.gtf(),
+        "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
+        "--encode-count-table", counts,
+        "--max-transcriptome-off-targets", 5,
+        "--reject-cross-hybridization", False,
+    )
+    hits = probes[probes["off_target_genes"].fillna("").str.contains("MINUSG")]
+    assert len(hits) > 0
+    assert set(hits["expression_risk"]) == {"MINUSG:HIGH(900)"}

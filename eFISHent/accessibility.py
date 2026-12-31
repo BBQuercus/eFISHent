@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 
+import Bio.Seq
 import pandas as pd
 
 
@@ -54,6 +55,8 @@ def compute_accessibility_scores(
 
     Uses local RNA folding (200nt window) around each probe binding site
     to determine what fraction of the target is unpaired (accessible).
+    Probe positions refer to target_sequence, which has the probes' own strand;
+    the RNA they bind is its reverse complement, and that is what gets folded.
     Returns a Series of accessibility scores in [0, 1].
     """
     scores = []
@@ -70,11 +73,12 @@ def compute_accessibility_scores(
             continue
 
         try:
-            dot_bracket = fold_sequence(local_seq)
+            dot_bracket = fold_sequence(Bio.Seq.reverse_complement(local_seq))
             if dot_bracket is None:
                 scores.append(1.0)
                 continue
 
+            dot_bracket = dot_bracket[::-1]  # back to probe direction
             probe_start_in_window = start - win_start
             probe_end_in_window = end - win_start
             binding_region = dot_bracket[probe_start_in_window:probe_end_in_window]

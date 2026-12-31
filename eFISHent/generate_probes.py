@@ -121,7 +121,11 @@ def create_candidate_probes_generator(
     else:
         windows = _all_windows(len(sequence), min_length, max_length)
 
+    unknown_bases = str(sequence.seq).upper()
     for idx, (start_pos, length) in enumerate(windows, start=1):
+        # No probe can be ordered against an unknown base
+        if "N" in unknown_bases[start_pos : start_pos + length]:
+            continue
         yield Bio.SeqRecord.SeqRecord(
             sequence.seq[start_pos : start_pos + length],
             id=f"candidate-{idx}-{start_pos}",

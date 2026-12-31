@@ -53,7 +53,7 @@ CONFIG_CLASSES: list[luigi.Config] = [
 
 FASTA_EXT: tuple[str] = (".fasta", ".fna", ".ffn", ".faa", ".frn", ".fa")
 
-SAM_FLAG_REVERSE: str = "16"
+SAM_FLAG_REVERSE: int = 0x10  # bit; secondary alignments carry 0x100 as well
 
 CLI_SHORTFORM: dict[str, str] = {
     "aligner": "al",

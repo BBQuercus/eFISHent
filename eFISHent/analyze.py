@@ -141,19 +141,24 @@ class AnalyzeProbeset(luigi.Task):
         task.fname_sam = os.path.splitext(task.fname_fasta)[0] + "_analysis.sam"
         task.fname_genome = util.get_genome_name()
         task.is_endogenous = SequenceConfig().is_endogenous
-        task.max_off_targets = 20
-
         aligner = ProbeConfig().aligner
+        # Bowtie reports probes with more hits than this as unaligned
+        task.max_off_targets = 20 if aligner == "bowtie2" else 10_000
+
         if aligner == "bowtie2":
             task.align_probes_bowtie2(threads=GeneralConfig().threads)
         else:
             task.align_probes(threads=GeneralConfig().threads)
 
-        df_sam = task.parse_raw_pysam(pysam.view(task.fname_sam))
+        # Mapped records only, with the same minimum match as in the probe design
+        df_sam = task.parse_raw_pysam(pysam.view(task.fname_sam, "--exclude-flags", "4"))
+        df_sam = task._drop_partial_alignments(df_sam)
         counts = df_sam.groupby("qname").size()
-        # Subtract 1 for the self-hit (endogenous)
-        df["off_targets"] = df["name"].map(counts).fillna(0).astype(int) - 1
-        df["off_targets"] = df["off_targets"].clip(lower=0)
+        df["off_targets"] = df["name"].map(counts).fillna(0).astype(int)
+        # A probe across an exon junction has no own site among the hits
+        task.fname_target = self.input()["sequence"].path
+        own = set(df_sam.loc[task._own_sites(df_sam), "qname"])
+        df["off_targets"] -= df["name"].isin(own).astype(int)
 
         # Clean up temp files
         if os.path.isfile(task.fname_sam):

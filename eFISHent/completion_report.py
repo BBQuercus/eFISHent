@@ -174,7 +174,8 @@ def _format_recommendation_breakdown(probe_df: pd.DataFrame) -> str | None:
     """Summarize PASS/FLAG/FAIL recommendation counts from probe data."""
     if "recommendation" not in probe_df.columns:
         return None
-    counts = probe_df["recommendation"].value_counts()
+    # "FLAG(low_quality)" -> "FLAG"
+    counts = probe_df["recommendation"].str.split("(").str[0].value_counts()
     parts = []
     for label, style in _RECOMMENDATION_STYLES.items():
         n = counts.get(label, 0)

@@ -148,7 +148,7 @@ def _run_install_script(dl_cmd: list[str], prefix: Path) -> None:
         print("Warning: could not download install script.")
         return
     result = subprocess.run(
-        ["sh", "-s", "--", "--deps-only", "--no-modify-rc",
+        ["bash", "-s", "--", "--deps-only", "--no-modify-rc",
          "--prefix", str(prefix)],
         input=dl_result.stdout, text=True, timeout=600,
     )
@@ -161,7 +161,7 @@ def _update_dependencies(prefix: Path) -> None:
     if not prefix.is_dir():
         print(f"No install directory at {prefix}, skipping dependency update.")
         print("Run the full installer to set up dependencies:")
-        print(f"  curl -LsSf {_INSTALL_SCRIPT_URL} | sh")
+        print(f"  curl -LsSf {_INSTALL_SCRIPT_URL} | bash")
         return
 
     dl_cmd = _download_command(_INSTALL_SCRIPT_URL)
@@ -189,7 +189,7 @@ def _print_dependency_summary() -> None:
 
     if not all_found:
         print("\nSome dependencies are missing. Run the full installer:")
-        print(f"  curl -LsSf {_INSTALL_SCRIPT_URL} | sh")
+        print(f"  curl -LsSf {_INSTALL_SCRIPT_URL} | bash")
 
 
 def self_update() -> None:

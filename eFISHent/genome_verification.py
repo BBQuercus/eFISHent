@@ -55,8 +55,17 @@ class GenomeVerificationMixin:
         Uses a different algorithm than Bowtie2 alignment to independently
         verify probe specificity. Only counts near-full-length matches
         (>= 75% of probe length at >= 90% identity) as significant hits.
-        Returns None if BLAST is not available.
+        Returns None if the check did not run: BLAST is not available, or the
+        transcriptome BLAST decides on off-targets (default max_off_targets of
+        an endogenous gene), where genome hits do not count and the search
+        would take minutes.
         """
+        if (
+            GeneralConfig().reference_transcriptome
+            and ProbeConfig().max_off_targets == 0
+            and SequenceConfig().is_endogenous
+        ):
+            return None
         if not shutil.which("blastn") or not shutil.which("makeblastdb"):
             return None
 
@@ -66,21 +75,13 @@ class GenomeVerificationMixin:
 
         self._verification_tmpdir = None
         try:
-            # When transcriptome BLAST handles off-target detection and
-            # max_off_targets is at default (0), the BLAST result is unused
-            # downstream — short-circuit before paying for makeblastdb +
-            # genome BLAST (multi-minute on networked filesystems).
             is_endogenous = SequenceConfig().is_endogenous
             max_off = ProbeConfig().max_off_targets
             max_expected = max_off + (1 if is_endogenous else 0)
-            has_transcriptome = bool(GeneralConfig().reference_transcriptome)
-            if has_transcriptome and max_off == 0 and is_endogenous:
-                hits_per_probe: dict[str, int] = {}
-            else:
-                db_path = self._ensure_genome_blast_db(genome)
-                if db_path is None:
-                    return None
-                hits_per_probe = self._count_genomic_hits(probes_fasta, db_path)
+            db_path = self._ensure_genome_blast_db(genome)
+            if db_path is None:
+                return None
+            hits_per_probe = self._count_genomic_hits(probes_fasta, db_path)
 
             probes = [r.id for r in Bio.SeqIO.parse(probes_fasta, "fasta")]
             clean = sum(

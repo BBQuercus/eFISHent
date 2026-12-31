@@ -15,6 +15,7 @@ from .config import GeneralConfig, ProbeConfig, SequenceConfig
 from .indexing import BuildBowtie2Index, BuildBowtieIndex
 from .off_target_annotation import AnnotationOffTargetFilterMixin
 from .off_target_genome import GenomeOffTargetFilterMixin
+from .prepare_sequence import PrepareSequence
 from .rdna_filter import FilterRibosomalRNA
 
 
@@ -67,7 +68,7 @@ class AlignProbeCandidates(
             probe_task = FilterRibosomalRNA()
         else:
             probe_task = BasicFiltering()
-        tasks = {"probes": probe_task, "bowtie": index_task}
+        tasks = {"probes": probe_task, "bowtie": index_task, "target": PrepareSequence()}
         if self.has_expression_filter or self.has_intergenic_filter or self.has_rrna_filter or self.has_pseudogene_filter:
             from .indexing import PrepareAnnotationFile
             tasks["annotation"] = PrepareAnnotationFile()
@@ -248,7 +249,8 @@ class AlignProbeCandidates(
         thermodynamic rescue to evaluate probes against the same filtered hits).
         """
         df = self.parse_raw_pysam(self._view_filtered_sam())
-        df = self._drop_partial_alignments(df)
+        if self.is_endogenous:  # otherwise df holds the unmapped probes
+            df = self._drop_partial_alignments(df)
         self._warn_if_all_exogenous_unmapped(df)
         df = self._filter_pre_count_off_targets(df)
 
@@ -276,7 +278,7 @@ class AlignProbeCandidates(
         20+nt probes — these won't stably hybridize. Keep only alignments
         where >=80% of the probe is matched.
         """
-        if self.aligner != "bowtie2" or not self.is_endogenous or df.empty:
+        if self.aligner != "bowtie2" or df.empty:
             return df
 
         pre_filter = len(df)
@@ -350,17 +352,15 @@ class AlignProbeCandidates(
             )
             return df
 
-        group_sizes = df.groupby("qname").size()
-        return df[
-            df["qname"].isin(
-                group_sizes[group_sizes <= self.max_off_targets + 1].index
-            )
-        ]
+        off_targets = df.loc[~self._own_sites(df), "qname"].value_counts()
+        too_many = off_targets[off_targets > self.max_off_targets].index
+        return df[~df["qname"].isin(too_many)]
 
     def run(self):
         util.log_stage_start(self.logger, "AlignProbeCandidates")
         # Naming
         self.fname_fasta = self.input()["probes"].path
+        self.fname_target = self.input()["target"].path
         self.fname_sam = os.path.splitext(self.fname_fasta)[0] + ".sam"
         self.fname_genome = util.get_genome_name()
         self.logger.info(
@@ -392,7 +392,8 @@ class AlignProbeCandidates(
 
         # Save output
         sequences = list(Bio.SeqIO.parse(self.fname_fasta, "fasta"))
-        candidates = [seq for seq in sequences if seq.id in df_sam["qname"].unique()]
+        kept = set(df_sam["qname"])
+        candidates = [seq for seq in sequences if seq.id in kept]
         self.logger.debug(df_sam["qname"].values)
         util.log_and_check_candidates(
             self.logger, "AlignProbeCandidates", len(candidates), len(sequences)

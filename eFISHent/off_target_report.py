@@ -11,6 +11,7 @@ import pandas as pd
 from . import util
 from .config import GeneralConfig, ProbeConfig
 from .gene_annotation import aggregate_off_target_genes, build_transcript_gene_map
+from .off_target_genes import match_gene_ids
 
 # Matches each "GENE(count)" entry of the off_target_genes column
 _OFF_TARGET_GENE_RE = re.compile(r"([^,\s]+)\(\d+\)")
@@ -245,7 +246,7 @@ class OffTargetReportMixin:
             return gene_expression
 
         try:
-            sep = "\t" if count_table.endswith(".tsv") else ","
+            sep = "," if count_table.lower().endswith(".csv") else "\t"
             df_expr = pd.read_csv(count_table, sep=sep)
             if len(df_expr.columns) < 2:
                 return gene_expression
@@ -255,8 +256,11 @@ class OffTargetReportMixin:
             mapping = build_transcript_gene_map(annotation)
 
             # Map gene_ids to expression values, using gene_name as key
+            gene_ids = match_gene_ids(
+                df_expr.iloc[:, 0].astype(str), set(mapping) | set(mapping.values())
+            )
             for _, row in df_expr.iterrows():
-                gid = str(row.iloc[0])
+                gid = gene_ids[str(row.iloc[0])]
                 expr_val = float(row.iloc[1])
                 # Try to get gene name from mapping
                 gname = mapping.get(gid, gid)
