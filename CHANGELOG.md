@@ -15,7 +15,7 @@
 
 **Use a new `--output-dir`** for each of these runs: the same command in the same directory reuses the old files.
 
-Other designs can change by a few probes, see the trial at the end.
+Other designs can change by a few probes, see the trial below the list.
 
 ### Fixes
 - **Intron probes**: `--target-regions intron` took its positions from the plus strand of the genome, and after the sequence was already reversed. Probes could bind exons. Exons are now located by comparing the sequence with the reference genome, for genes on both strands, exons of all isoforms are left out (a retained intron stays an intron), and no probe bridges two introns. The input must be the unspliced gene. If the introns are unknown or there are none (spliced sequence such as an NCBI download, gene not in the annotation, single exon), the run stops with an error; before, it designed exon probes. `both` warns if the sequence is not recognised as an unspliced gene
@@ -35,6 +35,18 @@ Other designs can change by a few probes, see the trial at the end.
 - **Exit code**: a design that fails now exits with 1 (before: 0)
 - **`--update` on Debian and Ubuntu**: the installer runs with `bash`, `sh` could not run it
 - **Checksums for pre-built genomes**: `--genome` / `--download-genome` now check every downloaded file against the SHA256 in the genome's `metadata.json`. On a mismatch the download stops with an error and the bad files are deleted, so the next run downloads them again. A file without a checksum entry is kept with a warning. A supplemental `genome_<k>.jf` that fails its checksum is deleted and the index is built locally.
+
+### Trial on 40 human genes
+Genes of the TrueProbes benchmark from 313 to 6,666 nt, `smfish` preset with transcriptome and annotation, v0.0.19 against v0.0.20:
+
+| | v0.0.19 | v0.0.20 |
+|---|---|---|
+| Probes | 711 | 711 |
+| Pairs of probes with a gap below `--spacing` (2 nt) | 8 | 0 |
+
+15 genes keep the same set. In the other 25, 46 probes moved by a few bases or to a place nearby, and every change comes from the spacing rule or from the burden of genes without a name. `quality` is relative to the median Tm of the set, so it can change for the other probes of such a set, and so can `recommendation`.
+
+Eight of these genes without a transcriptome: 154 candidates are no longer accepted, all of them across an exon junction; no candidate inside an exon was lost. The final sets have 98 probes before and 96 after. RAB5C has 11 → 8: one probe also bound on another chromosome, and the final genome check, which does not refill gaps, removed three of the probes chosen around it.
 
 ## v0.0.19
 
