@@ -221,7 +221,7 @@ class GenomeOffTargetFilterMixin:
         probes = {seq.id: str(seq.seq) for seq in Bio.SeqIO.parse(self.fname_fasta, "fasta")}
         hits = df_sam if self._all_hits is None else self._all_hits
         own = hits[find_own_sites(hits, probes, target, loci)]
-        place = ["qname", "rname", "pos", "flag"]
+        place = ["qname", "rname", "pos", "cigar", "flag"]  # clipped hits share a pos
         is_own = pd.MultiIndex.from_frame(df_sam[place]).isin(pd.MultiIndex.from_frame(own[place]))
         return pd.Series(is_own, index=df_sam.index)
 

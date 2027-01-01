@@ -1,21 +1,28 @@
 """Small cases, each with one right answer, for the steps that choose, count and report probes."""
 
+import contextvars
 import copy
 import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import Bio.Seq
+import Bio.SeqIO
 import Bio.SeqRecord
+import luigi
 import pandas as pd
 import pysam
 import pytest
 
 from eFISHent import accessibility, updates
 from eFISHent.alignment import AlignProbeCandidates
+from eFISHent.analyze import AnalyzeProbeset
 from eFISHent.basic_filtering import compute_off_target_tm
+from eFISHent.cleanup import CleanUpOutput
 from eFISHent.completion_report import _format_recommendation_breakdown
 from eFISHent.config import ProbeConfig
-from eFISHent.gene_annotation import build_transcript_gene_map
+from eFISHent.gene_annotation import build_transcript_gene_map, read_transcripts
 from eFISHent.indexing import PrepareAnnotationFile
 from eFISHent.off_target_genes import aggregate_off_target_genes
 from eFISHent.off_target_report import OffTargetReportMixin
@@ -191,6 +198,10 @@ def test_ids_with_a_dot_inside_stay_apart(tmp_path):
     assert expression["NAMED"] == 5
 
 
+def revcomp(seq: str) -> str:
+    return str(Bio.Seq.Seq(seq).reverse_complement())
+
+
 GENE = "".join(random.Random(5).choices("ACGT", k=400))
 
 
@@ -280,26 +291,70 @@ def test_coordinate_chooses_between_two_sites_close_together(first, inserted):
     assert hits.loc[own, "pos"].tolist() == ([] if inserted else [101])
 
 
-@pytest.mark.parametrize("doubt", [None, "named elsewhere", "two equal loci", "gap"])
+def _own_transcript_hits(genome, exons, target, probe, places, named=()):
+    """Hits of a probe of 21 bases on READ, a transcript on the plus strand of genome."""
+    target, probe = revcomp(target), revcomp(probe)
+    step = {name: revcomp(tile) for name, tile in tile_target(target).items()}
+    loci = find_loci(_sam(*(
+        (name, at + 1, "24M", 16) for name, tile in step.items()
+        for at in range(len(genome)) if genome.startswith(tile, at)
+    )), target)
+    hits = pd.DataFrame(
+        [("p", name, 1, 21, at + 21, at + 1, gaps) for name, at, gaps in places],
+        columns=["qseqid", "sseqid", "qstart", "qend", "sstart", "send", "gapopen"],
+    )
+    return find_own_transcript_hits(
+        hits, {"p": probe}, target, loci, {"READ": Transcript.from_exons("1", "+", exons)},
+        list(named), lambda chrom, start, end: genome[start:end],
+    ).tolist()
+
+
+SPACER = "".join(random.Random(7).choices("ACGT", k=1_000))
+
+
+@pytest.mark.parametrize("doubt", [None, "named elsewhere", "named unclear", "two equal loci", "gap"])
 def test_transcript_of_another_name_needs_proof(doubt):
     """READ has the bases of the gene at its own place and a copy of 100 of them after that."""
-    places = [5_000, 90_000] if doubt == "two equal loci" else [5_000]
-    tiles = _sam(*((name, place + int(name) + 1, "24M", 16)
-                   for name in tile_target(GENE) for place in places))
-    read = Transcript.from_exons("1", "+", [(5_001, 5_400), (7_001, 7_100)])
-    named = Transcript.from_exons("1", "+", [(60_001, 60_400)])
-    # The target reads like the probes, against the gene on the plus strand
-    target = str(Bio.Seq.Seq(GENE).reverse_complement())
-    loci = find_loci(tiles.assign(qname=[str(376 - int(name)) for name in tiles["qname"]]), target)
-    hits = pd.DataFrame(
-        [("p", "READ", 1, 21, 71, 51), ("p", "READ", 1, 21, 471, 451), ("p", "OTHER", 1, 21, 71, 51)],
-        columns=["qseqid", "sseqid", "qstart", "qend", "sstart", "send"],
-    ).assign(gapopen=int(doubt == "gap"))
-    own = find_own_transcript_hits(
-        hits, {"p": target[329:350]}, target, loci,
-        {"READ": read}, [named] if doubt == "named elsewhere" else [],
+    genome = SPACER + GENE + SPACER + GENE[:100] + SPACER
+    if doubt == "two equal loci":
+        genome += GENE
+    named = {
+        "named elsewhere": [Transcript.from_exons("1", "+", [(2_001, 2_300)])],
+        "named unclear": [None],
+    }
+    own = _own_transcript_hits(
+        genome, [(1_001, 1_400), (2_401, 2_500)], GENE, GENE[50:71],
+        [("READ", 50, doubt == "gap"), ("READ", 450, 0), ("OTHER", 50, 0)], named.get(doubt, ()),
     )
-    assert own.tolist() == [doubt is None, False, False]
+    assert own == [doubt is None, False, False]
+
+
+@pytest.mark.parametrize("start, length", [(195, 24), (197, 24), (195, 36), (205, 36), (210, 36)])
+@pytest.mark.parametrize("second_in_transcript", [True, False])
+def test_tandem_duplication_has_no_own_place(start, length, second_in_transcript):
+    """The genome has a piece of the target twice in a row, so nothing tells the two apart."""
+    end = 195 + length
+    genome = SPACER + GENE[:end] + GENE[195:] + SPACER
+    places = [("READ", start, 0)] + [("READ", start + length, 0)] * second_in_transcript
+    end = 1_400 + length if second_in_transcript else 1_000 + end
+    own = _own_transcript_hits(genome, [(1_001, end)], GENE, GENE[start : start + 21], places)
+    assert not any(own)
+
+
+def test_junction_probe_keeps_its_transcript():
+    """Half of the probe lies before an intron and half behind it: that is one place."""
+    genome = SPACER + GENE[:200] + SPACER + GENE[200:] + SPACER
+    exons = [(1_001, 1_200), (2_201, 2_400)]
+    assert _own_transcript_hits(genome, exons, GENE, GENE[190:211], [("READ", 190, 0)]) == [True]
+
+
+@pytest.mark.parametrize("strand, is_known", [("+", True), ("-", True), (".", False), ("?", False)])
+def test_transcript_without_a_strand_is_not_resolved(tmp_path, strand, is_known):
+    gtf = tmp_path / "a.gtf"
+    gtf.write_text(f'1\tx\texon\t11\t20\t.\t{strand}\t.\tgene_id "G"; transcript_id "T";\n')
+    found = read_transcripts(["T", "MISSING"], str(gtf))
+    assert list(found) == ["T"]
+    assert (found["T"] is not None) == is_known
 
 
 def test_order_of_the_annotation_does_not_choose_the_introns():
@@ -368,6 +423,79 @@ def test_tm_rescue_counts_a_stable_site_beside_the_own_one(tmp_path, first):
     with patch("eFISHent.off_target_genome.GeneralConfig") as config:
         config.return_value.reference_genome = str(tmp_path / "genome.fa")
         assert task.filter_thermodynamic_off_targets(hits[:0], hits).empty
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_clipped_hit_with_the_position_of_the_own_site_counts(tmp_path, first):
+    """SAM gives both hits position 101, but the clipped one starts 3 bases before it."""
+    for name, seq in (("target", GENE), ("probes", GENE[100:121])):
+        (tmp_path / f"{name}.fa").write_text(f">p\n{seq}\n")
+    hits = _sam(("p", 101, "21M", 256), ("p", 101, "3S18M", 256)).iloc[[first, 1 - first]]
+    task = copy.copy(AlignProbeCandidates())
+    task.fname_target, task.fname_fasta = str(tmp_path / "target.fa"), str(tmp_path / "probes.fa")
+    task.is_endogenous, task._all_hits = True, None
+    task._loci = find_loci(_tiles_in(GENE, GENE), GENE)
+    assert hits.loc[task._own_sites(hits), "cigar"].tolist() == ["21M"]
+
+
+@pytest.mark.parametrize("in_threads", [False, True])
+def test_analyses_in_one_process_do_not_share_their_state(tmp_path, in_threads):
+    """Two genes, each with one probe that binds only its own gene."""
+    other = "".join(random.Random(6).choices("ACGT", k=400))
+    genome = GENE + "T" * 50 + other
+    barrier = threading.Barrier(2 if in_threads else 1, timeout=10)
+    probe_file = contextvars.ContextVar("probe_file")
+
+    def align(task, threads):
+        """Find all perfect places; both analyses have written their probes before one reads."""
+        barrier.wait()
+        rows = [f"{r.id}\t0\t1\t{at + 1}\t255\t{len(r)}M\t*\t0\t0\t{r.seq}\t{'I' * len(r)}\tNM:i:0"
+                for r in Bio.SeqIO.parse(task.fname_fasta, "fasta")
+                for at in range(len(genome)) if genome.startswith(str(r.seq), at)]
+        with open(task.fname_sam, "w") as f:
+            f.write("\n".join([f"@SQ\tSN:1\tLN:{len(genome)}", *rows]) + "\n")
+        barrier.wait()
+
+    def analyse(name, target):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "probes.fa").write_text(f">{name}\n{target[100:121]}\n")
+        (folder / "target.fa").write_text(f">{name}\n{target}\n")
+        probe_file.set(str(folder / "probes.fa"))
+        analysis = copy.copy(AnalyzeProbeset())
+        analysis.input = lambda: {"sequence": luigi.LocalTarget(str(folder / "target.fa"))}
+        table = analysis._compute_off_targets(pd.DataFrame({"name": [name]}))
+        return dict(zip(table["name"], table["off_targets"]))
+
+    with (
+        patch("eFISHent.analyze.RunConfig") as run_config,
+        patch("eFISHent.analyze.SequenceConfig") as sequence_config,
+        patch("eFISHent.analyze.util.get_genome_name", return_value="genome"),
+        patch.object(AlignProbeCandidates, "align_probes", align),
+        patch.object(AlignProbeCandidates, "align_probes_bowtie2", align),
+    ):
+        type(run_config.return_value).analyze_probeset = property(lambda _: probe_file.get())
+        sequence_config.return_value.is_endogenous = True
+        genes = {"a": GENE, "b": other}
+        with ThreadPoolExecutor(2 if in_threads else 1) as pool:
+            assert list(pool.map(analyse, genes, genes.values())) == [{"a": 0}, {"b": 0}]
+
+
+def test_genome_check_counts_places_and_not_alignments(tmp_path):
+    """Exact counts from given BLAST rows, where a real search adds shorter alignments."""
+    starts = {"close": [998, 1_003], "row": range(990, 1_026, 5), "once": [500]}
+    rows = [(name, "1", 100, 25, 0, 0, 1, 25, at, at + 24, 25)
+            for name, places in starts.items() for at in places]
+    rows += [
+        ("once", "1", 100, 22, 0, 0, 4, 25, 503, 524, 25),  # the same place, 3 bases shorter
+        ("once", "1", 100, 25, 0, 0, 1, 25, 524, 500, 25),  # the other strand
+        ("once", "1", 100, 19, 0, 0, 1, 19, 700, 718, 25),  # less than 80 % of the probe
+    ]
+    with patch("eFISHent.genome_verification.subprocess.check_call") as blast:
+        blast.side_effect = lambda args, **_: pd.DataFrame(rows).to_csv(
+            args[args.index("-out") + 1], sep="\t", header=False, index=False)
+        counts = CleanUpOutput._count_genomic_hits("probes.fa", "genome")
+    assert counts == {"close": 2, "row": 8, "once": 2}
 
 
 @pytest.mark.parametrize("pos, masked", [(77, False), (78, True), (101, True), (102, False)])

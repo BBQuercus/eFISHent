@@ -59,6 +59,14 @@ class AlignProbeCandidates(
         )
         self.has_transcriptome = bool(GeneralConfig().reference_transcriptome)
 
+    @classmethod
+    def separate(cls) -> "AlignProbeCandidates":
+        """A new task with the settings of now, without the files and hits of another use.
+
+        AlignProbeCandidates() returns the same object every time, because luigi keeps it.
+        """
+        return type.__call__(cls)
+
     def requires(self):
         if self.aligner == "bowtie2":
             index_task = BuildBowtie2Index()
@@ -370,6 +378,7 @@ class AlignProbeCandidates(
         self.fname_target = self.input()["target"].path
         self.fname_sam = os.path.splitext(self.fname_fasta)[0] + ".sam"
         self.fname_genome = util.get_genome_name()
+        self._all_hits = self._loci = None
         self.logger.info(
             f"Aligning with {self.aligner} against {os.path.basename(self.fname_genome)}"
         )

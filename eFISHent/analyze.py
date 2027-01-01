@@ -150,7 +150,7 @@ class AnalyzeProbeset(luigi.Task):
         """
         from .alignment import AlignProbeCandidates
 
-        task = AlignProbeCandidates()
+        task = AlignProbeCandidates.separate()
         task.fname_genome = util.get_genome_name()
         task.fname_target = self.input()["sequence"].path
         task.is_endogenous = SequenceConfig().is_endogenous

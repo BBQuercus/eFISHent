@@ -70,11 +70,12 @@ def build_transcript_gene_map(gtf_path: str) -> dict[str, str]:
     return mapping
 
 
-def read_transcripts(names: Iterable[str], gtf_path: str) -> dict[str, Transcript]:
+def read_transcripts(names: Iterable[str], gtf_path: str) -> dict[str, Transcript | None]:
     """Read where the exons of some transcripts lie, keyed by the given names.
 
     Versions and letter case of the IDs do not matter. A transcript is missing if the
-    GTF does not have it or has it in several places, such as on X and Y.
+    GTF does not have it, and None if its place is not clear: without a strand, or in
+    several places such as on X and Y.
     """
     names = list(names)
     keys = {name: strip_version(name).lower() for name in names}
@@ -90,11 +91,11 @@ def read_transcripts(names: Iterable[str], gtf_path: str) -> dict[str, Transcrip
                 exons.setdefault(key, {}).setdefault((chrom, strand), []).append(
                     (int(start), int(end))
                 )
-    found = {
-        key: Transcript.from_exons(*place, pieces)
-        for key, places in exons.items() if len(places) == 1
-        for place, pieces in places.items()
-    }
+    found: dict[str, Transcript | None] = {}
+    for key, places in exons.items():
+        ((chrom, strand), pieces), *more = places.items()
+        is_clear = strand in ("+", "-") and not more
+        found[key] = Transcript.from_exons(chrom, strand, pieces) if is_clear else None
     return {name: found[key] for name, key in keys.items() if key in found}
 
 

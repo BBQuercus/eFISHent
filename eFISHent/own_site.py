@@ -5,7 +5,7 @@ off-target: a lost probe costs less than an off-target that nobody sees.
 """
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -21,6 +21,7 @@ MAX_TILE_HITS = 20  # tiles in repeats do not help to find the gene
 MIN_INTRON = 20
 MAX_INTRON = 1_500_000
 MIN_PIECE = 100  # bases of the target that a locus must have; less can be chance
+MIN_SAME = 0.75  # part of the bases that makes a second place as good as the own one
 MAX_DELETION = 5  # bases that the target may have more than the genome in one place
 
 
@@ -84,6 +85,22 @@ class Locus:
         return (hit.chrom, hit.is_reverse) == (first.chrom, first.is_reverse) and any(
             hit.shift == tile.shift for tile in self.around(hit.in_target, length)
         )
+
+    def places_of(self, piece: str, start: int, fetch: Callable[[str, int, int], str]) -> int:
+        """Count the places in line with any tile where the genome reads like piece.
+
+        start is the place of piece in the target. A piece across an intron has none.
+        """
+        first, count = self.tiles[0], 0
+        for shift in {tile.shift for tile in self.tiles}:
+            begin = start + shift if not first.is_reverse else -(start + shift + len(piece))
+            if begin < 0:
+                continue
+            found = fetch(first.chrom, begin, begin + len(piece)).upper()
+            if first.is_reverse:
+                found = Bio.Seq.reverse_complement(found)
+            count += sum(a == b for a, b in zip(piece, found)) >= MIN_SAME * len(piece)
+        return count
 
     def has_intron_at(self, start: int, length: int) -> bool:
         before, after = self.around(start, length)
@@ -273,7 +290,7 @@ class Transcript:
 
     @classmethod
     def from_exons(cls, chrom: str, strand: str, exons: list[tuple[int, int]]) -> "Transcript":
-        """exons are start and end as in a GTF: from 1, both included."""
+        """exons are start and end as in a GTF: from 1, both included; strand is + or -."""
         bases = np.concatenate([np.arange(start - 1, end) for start, end in sorted(exons)])
         return cls(chrom, strand == "+", -(bases + 1) if strand == "+" else bases[::-1])
 
@@ -290,15 +307,18 @@ def find_own_transcript_hits(
     probes: dict[str, str],
     target: str,
     loci: list[Locus],
-    transcripts: dict[str, Transcript],
-    named: list[Transcript],
+    transcripts: dict[str, Transcript | None],
+    named: list[Transcript | None],
+    fetch: Callable[[str, int, int], str],
 ) -> pd.Series:
     """Mark the BLAST hits that are the target's own RNA under another name.
 
     That is a hit whose bases all lie at the probe's own place in the genome, on the
-    same strand. transcripts are keyed by sseqid; a hit of any other one is not
-    marked. named are the annotated transcripts with the name of the target: if there
-    are some, one of them must lie at that place too.
+    same strand, if the gene has no second place for them (a tandem duplication).
+    transcripts are keyed by sseqid; a hit of any other one, or of None (place not
+    clear), is not marked. named are the annotated transcripts with the name of the
+    target: if there are some, one of them must lie at that place too. fetch returns
+    a piece of a chromosome from its start and end, half-open and from 0.
     """
     target = target.upper()
     is_own = pd.Series(False, index=df_blast.index)
@@ -306,7 +326,7 @@ def find_own_transcript_hits(
         name: _position_in_target(probes[name].upper(), target)
         for name in df_blast["qseqid"].unique()
     }
-    trusted = {id(locus) for locus in loci if not named or any(t.lies_at(locus) for t in named)}
+    trusted = {id(locus) for locus in loci if not named or any(t and t.lies_at(locus) for t in named)}
     for hit in df_blast.itertuples():
         transcript, place = transcripts.get(hit.sseqid), places[hit.qseqid]
         if transcript is None or place is None or not place[1] or hit.gapopen:
@@ -320,5 +340,7 @@ def find_own_transcript_hits(
             continue
         in_genome = transcript.positions[hit.send - 1 : hit.sstart][::-1]
         shifts = in_genome - np.arange(start + hit.qstart - 1, start + hit.qend)
-        is_own[hit.Index] = {tile.shift for tile in locus.around(start, length)}.issuperset(shifts)
+        if {tile.shift for tile in locus.around(start, length)}.issuperset(shifts):
+            piece = probes[hit.qseqid][hit.qstart - 1 : hit.qend].upper()
+            is_own[hit.Index] = locus.places_of(piece, start + hit.qstart - 1, fetch) <= 1
     return is_own
