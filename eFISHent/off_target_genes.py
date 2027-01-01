@@ -2,30 +2,51 @@
 
 import logging
 import re
+from collections.abc import Iterable
 
 import pandas as pd
 
 logger = logging.getLogger("custom-logger")
 
 
+def strip_version(name: str) -> str:
+    """Remove the version of an ID: ENST00000123456.3 -> ENST00000123456.
+
+    Only after five digits, because in SPAC212.02 or MSTRG.7 the number names the gene.
+    """
+    return re.sub(r"(?<=\d{5})\.\d+(_PAR_Y)?$", "", name, flags=re.IGNORECASE)
+
+
 def _candidate_ids(transcript_id: str):
     """Yield the IDs to look up for a BLAST subject ID, in order of preference."""
     # Direct lookup, then without version suffix
     yield transcript_id
-    yield transcript_id.split(".")[0]
+    yield strip_version(transcript_id)
 
     # Handle pipe-delimited IDs (gffread format: gene|transcript|...)
     if "|" in transcript_id:
         for part in transcript_id.split("|"):
             part = part.strip()
             yield part
-            yield part.split(".")[0]
+            yield strip_version(part)
 
     # Handle underscore-delimited IDs: try first two parts
     # (common in RefSeq: NM_001234)
     parts = transcript_id.split("_")
     if len(parts) >= 2:
         yield f"{parts[0]}_{parts[1]}"
+
+
+def match_gene_ids(ids: Iterable[str], annotated: Iterable[str]) -> dict[str, str]:
+    """Find the annotated gene ID for each ID, whichever of the two has a version."""
+    annotated = set(annotated)
+    unversioned = {strip_version(gene): gene for gene in annotated}
+    return {
+        name: name
+        if name in annotated
+        else unversioned.get(strip_version(name), strip_version(name))
+        for name in ids
+    }
 
 
 def map_transcript_to_gene(
@@ -51,6 +72,23 @@ def map_transcript_to_gene(
     return transcript_id
 
 
+def name_pattern(name: str) -> str:
+    """Regex matching name as a delimited token of a subject ID.
+
+    Worm genes like T07A9.9 name their isoforms T07A9.9a, T07A9.9b.
+    """
+    isoform = "[a-z]?" if re.fullmatch(r"[a-z]\w+\.\d+", name) else ""
+    return rf"(?:^|[|_\-.\s]){re.escape(name)}{isoform}(?:$|[|_\-.\s])"
+
+
+def add_annotated_names(names: set[str], mapping: dict[str, str]) -> set[str]:
+    """Add the gene names of all gene/transcript IDs in names (lowercase).
+
+    Lets a target given by its Ensembl ID be recognised by its gene name.
+    """
+    return names | {gene.lower() for key, gene in mapping.items() if key.lower() in names}
+
+
 def _cli_gene_name() -> str:
     """The --gene-name CLI value (lowercase), or "" if unavailable."""
     try:
@@ -62,12 +100,12 @@ def _cli_gene_name() -> str:
         return ""
 
 
-def _target_name_variants(target_gene: str) -> set[str]:
-    """Build the set of target gene name variants for self-hit detection.
+def _target_name_variants(target_gene: str) -> tuple[set[str], str]:
+    """Build the target gene name variants for self-hit detection.
 
-    target_gene may be "homo_sapiens_actb" (file-based) while the GTF
-    gene name is just "ACTB", so also include the CLI --gene-name value
-    and any suffix of the target after underscores (organism prefix).
+    Returns (names, last_part). names also identify a transcript by a token
+    of its ID. last_part is the gene in names like "homo_sapiens_actb"; it can
+    be as short as "2", so it only counts when it equals the annotated gene name.
     """
     target_lower = target_gene.lower()
     # Strip common suffixes to get clean gene name for matching
@@ -76,28 +114,28 @@ def _target_name_variants(target_gene: str) -> set[str]:
         r"[_\-]?(cds|mrna|transcript|seq|odd|even).*$", "", target_lower
     )
     target_names = {target_lower, target_clean}
-    # Add the bare gene name (last component after organism prefix)
-    # e.g., "homo_sapiens_actb" -> "actb"
-    parts = target_lower.split("_")
-    if len(parts) > 1:
-        target_names.add(parts[-1])
     cli_name = _cli_gene_name()
     if cli_name:
         target_names.add(cli_name)
     target_names.discard("")
-    return target_names
+    return target_names, target_lower.split("_")[-1]
 
 
-def _is_target_hit(gene: str, sseqid: str, target_names: set[str]) -> bool:
+def _is_target_hit(
+    gene: str, sseqid: str, target_names: set[str], last_part: str
+) -> bool:
     """Check if a hit is to the target gene (by gene name or subject ID)."""
-    if gene.lower() in target_names:
+    if gene.lower() in target_names | {last_part}:
         return True
     sseqid_lower = sseqid.lower()
-    return any(name in sseqid_lower for name in target_names)
+    return any(re.search(name_pattern(name), sseqid_lower) for name in target_names)
 
 
 def _summarize_probe_hits(
-    group: pd.DataFrame, mapping: dict[str, str], target_names: set[str]
+    group: pd.DataFrame,
+    mapping: dict[str, str],
+    target_names: set[str],
+    last_part: str,
 ) -> dict:
     """Summarize one probe's off-target BLAST hits."""
     gene_counts: dict[str, int] = {}
@@ -107,7 +145,7 @@ def _summarize_probe_hits(
 
     for _, hit in group.iterrows():
         gene = map_transcript_to_gene(str(hit["sseqid"]), mapping)
-        if _is_target_hit(gene, str(hit["sseqid"]), target_names):
+        if _is_target_hit(gene, str(hit["sseqid"]), target_names, last_part):
             continue
 
         gene_counts[gene] = gene_counts.get(gene, 0) + 1
@@ -154,8 +192,9 @@ def aggregate_off_target_genes(
             "worst_match": str (best match quality "pident%/length_bp/mismatches_mm"),
         }
     """
-    target_names = _target_name_variants(target_gene)
+    target_names, last_part = _target_name_variants(target_gene)
+    target_names = add_annotated_names(target_names, mapping)
     return {
-        str(probe_id): _summarize_probe_hits(group, mapping, target_names)
+        str(probe_id): _summarize_probe_hits(group, mapping, target_names, last_part)
         for probe_id, group in blast_hits.groupby("qseqid")
     }

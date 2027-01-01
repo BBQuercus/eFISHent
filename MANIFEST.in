@@ -9,6 +9,7 @@ recursive-include conda *.yaml
 include *.md
 include eFISHent/Fold_osx
 include eFISHent/Fold_linux
-include LICENSE
+include license.txt
+include CITATION.cff
 include environment.yml
 include requirements.txt

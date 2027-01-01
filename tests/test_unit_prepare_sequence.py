@@ -1,3 +1,4 @@
+import random
 import shutil
 import subprocess
 from unittest.mock import MagicMock, patch
@@ -337,12 +338,12 @@ class TestRegionSelection:
         result = task._apply_region_selection(seq, "exon", "TP53")
         assert str(result.seq) == str(seq.seq)
 
-    def test_intron_mode_fallback_without_annotation(self):
-        """Intron mode without annotation should return unchanged."""
+    def test_intron_mode_needs_an_annotation(self):
+        """Without annotation the introns are unknown: stop, no exon probes instead."""
         task = PrepareSequence()
         seq = self._make_seq("ATCGATCG" * 10)
-        result = task._apply_region_selection(seq, "intron", "TP53")
-        assert str(result.seq) == str(seq.seq)
+        with pytest.raises(ValueError, match="reference-annotation"):
+            task._apply_region_selection(seq, "intron", "TP53")
 
     def test_both_mode_fallback_without_annotation(self):
         task = PrepareSequence()
@@ -366,8 +367,8 @@ class TestRegionSelection:
             assert str(result.seq) == "CCCCCCCCCC"
             assert "introns" in result.id
 
-    def test_intron_mode_single_exon_fallback(self):
-        """Intron mode for single-exon gene should return unchanged."""
+    def test_intron_mode_stops_for_single_exon(self):
+        """A single-exon gene has no introns: stop, no exon probes instead."""
         task = PrepareSequence()
         seq = self._make_seq("ATCGATCGATCGATCG")
         exons = [(0, 16)]  # Single exon covering full length
@@ -376,9 +377,8 @@ class TestRegionSelection:
              patch("eFISHent.region_selection.GeneralConfig") as mock_gc:
             mock_gc.return_value.reference_annotation = "/fake/annotation.gtf"
             mock_gc.return_value.reference_genome = "/fake/genome.fa"
-            result = task._apply_region_selection(seq, "intron", "TP53")
-            # Should return unchanged since no intronic regions
-            assert str(result.seq) == "ATCGATCGATCGATCG"
+            with pytest.raises(ValueError, match="No intronic regions"):
+                task._apply_region_selection(seq, "intron", "TP53")
 
     def test_both_mode_with_annotation(self):
         """Both mode should return the full pre-mRNA sequence."""
@@ -393,8 +393,8 @@ class TestRegionSelection:
             result = task._apply_region_selection(seq, "both", "TP53")
             assert str(result.seq) == "ATCGATCGATCG"
 
-    def test_intron_mode_no_exons_found_fallback(self):
-        """Intron mode with no exons found should return unchanged."""
+    def test_intron_mode_stops_for_unknown_gene(self):
+        """A gene without annotated exons has unknown introns: stop."""
         task = PrepareSequence()
         seq = self._make_seq("ATCGATCG" * 10)
 
@@ -402,72 +402,100 @@ class TestRegionSelection:
              patch("eFISHent.region_selection.GeneralConfig") as mock_gc:
             mock_gc.return_value.reference_annotation = "/fake/annotation.gtf"
             mock_gc.return_value.reference_genome = "/fake/genome.fa"
-            result = task._apply_region_selection(seq, "intron", "TP53")
-            assert str(result.seq) == str(seq.seq)
+            with pytest.raises(ValueError, match="no exons for TP53"):
+                task._apply_region_selection(seq, "intron", "TP53")
 
 
 class TestExtractExonBoundaries:
     """Tests for _extract_exon_boundaries method."""
+
+    @pytest.fixture
+    def exons_of(self, tmp_path):
+        """Exons found for TP53 in a 3 kb gene that starts at base 1,000 of the genome."""
+        rng = random.Random(3)
+        genome = "".join(rng.choice("ACGT") for _ in range(5000))
+        path = tmp_path / "genome.fa"
+        path.write_text(f">chr1\n{genome}\n")
+        gene = Bio.SeqRecord.SeqRecord(Bio.Seq.Seq(genome[999:2200]), id="TP53")
+
+        def run(annotation):
+            with patch("os.path.isfile", return_value=True), \
+                 patch("eFISHent.indexing.read_annotation", return_value=annotation), \
+                 patch("eFISHent.region_selection.GeneralConfig") as config:
+                config.return_value.reference_genome = str(path)
+                return PrepareSequence()._extract_exon_boundaries(
+                    "TP53", "/fake/annotation.gtf", gene
+                )
+
+        return run
 
     def test_parse_error_returns_none(self):
         """If GTF parsing fails, should return None."""
         task = PrepareSequence()
         # Neither parquet nor raw file exists → returns None
         with patch("os.path.isfile", return_value=False):
-            result = task._extract_exon_boundaries("TP53", "/fake/annotation.gtf")
+            result = task._extract_exon_boundaries(
+                "TP53", "/fake/annotation.gtf", Bio.SeqRecord.SeqRecord(Bio.Seq.Seq("ACGT"))
+            )
             assert result is None
 
-    def test_no_matching_gene_returns_none(self):
+    def test_no_matching_gene_returns_none(self, exons_of):
         """If gene not found in GTF, should return None."""
-        task = PrepareSequence()
-        df = pd.DataFrame({
+        assert exons_of(pd.DataFrame({
+            "seqname": ["chr1"],
             "feature": ["exon"],
             "gene_name": ["OTHER_GENE"],
             "gene_id": ["ENSG99999"],
             "start": [100],
             "end": [200],
             "transcript_id": ["ENST00001"],
-        })
-        with patch("os.path.isfile", return_value=True), \
-             patch("eFISHent.indexing.read_annotation", return_value=df):
-            result = task._extract_exon_boundaries("TP53", "/fake/annotation.gtf")
-            assert result is None
+        })) is None
 
-    def test_matching_gene_returns_exons(self):
-        """Should return sorted exon boundaries in relative coordinates."""
-        task = PrepareSequence()
-        df = pd.DataFrame({
+    def test_matching_gene_returns_exons(self, exons_of):
+        """GTF bases 1000-1100 (both included) are the first 101 bases of the gene."""
+        assert exons_of(pd.DataFrame({
+            "seqname": ["chr1"] * 3,
             "feature": ["exon", "exon", "gene"],
             "gene_name": ["TP53", "TP53", "TP53"],
             "gene_id": ["ENSG001", "ENSG001", "ENSG001"],
             "start": [1000, 2000, 1000],
             "end": [1100, 2200, 2200],
             "transcript_id": ["ENST001", "ENST001", "ENST001"],
-        })
-        with patch("os.path.isfile", return_value=True), \
-             patch("eFISHent.indexing.read_annotation", return_value=df):
-            result = task._extract_exon_boundaries("TP53", "/fake/annotation.gtf")
-            assert result is not None
-            assert len(result) == 2
-            assert result[0] == (0, 100)  # 1000-1000, 1100-1000
-            assert result[1] == (1000, 1200)  # 2000-1000, 2200-1000
+        })) == [(0, 101), (1000, 1201)]
 
-    def test_gene_id_fallback(self):
+    def test_gene_id_fallback(self, exons_of):
         """If gene_name doesn't match, should try gene_id."""
-        task = PrepareSequence()
-        df = pd.DataFrame({
-            "feature": ["exon"],
-            "gene_name": ["SomeOtherName"],
-            "gene_id": ["TP53_gene"],
-            "start": [500],
-            "end": [600],
-            "transcript_id": ["ENST001"],
-        })
-        with patch("os.path.isfile", return_value=True), \
-             patch("eFISHent.indexing.read_annotation", return_value=df):
-            result = task._extract_exon_boundaries("TP53", "/fake/annotation.gtf")
-            assert result is not None
-            assert len(result) == 1
+        assert exons_of(pd.DataFrame({
+            "seqname": ["chr1"] * 2,
+            "feature": ["exon"] * 2,
+            "gene_name": ["SomeOtherName"] * 2,
+            "gene_id": ["TP53_gene"] * 2,
+            "start": [1000, 2100],
+            "end": [1100, 2200],
+            "transcript_id": ["ENST001"] * 2,
+        })) == [(0, 101), (1100, 1201)]
+
+
+    @staticmethod
+    def _exon_table(rows):
+        """Rows of (gene_id, transcript_id, start, end) as exons called TP53 on chr1."""
+        df = pd.DataFrame(rows, columns=["gene_id", "transcript_id", "start", "end"])
+        return df.assign(seqname="chr1", feature="exon", gene_name="TP53")
+
+    def test_part_of_an_exon_that_one_transcript_skips_stays_exon(self, exons_of):
+        """The transcript with most exons does not outvote those that keep the piece."""
+        rows = [("G", f"T{n}", *span) for n in range(3) for span in ((1000, 1300), (2000, 2200))]
+        rows += [("G", "ODD", *span) for span in ((1000, 1050), (1200, 1300), (2000, 2200))]
+        assert exons_of(self._exon_table(rows)) == [(0, 301), (1000, 1201)]
+
+    def test_exons_of_all_genes_with_the_name_count(self, exons_of):
+        rows = [("G1", "T1", 1000, 1100), ("G1", "T1", 2000, 2200), ("G2", "T2", 1500, 1600)]
+        assert exons_of(self._exon_table(rows)) == [(0, 101), (500, 601), (1000, 1201)]
+
+    def test_annotation_without_gene_names(self, exons_of):
+        rows = [("TP53", "T1", 1000, 1100), ("TP53", "T1", 2000, 2200)]
+        table = self._exon_table(rows).drop(columns="gene_name")
+        assert exons_of(table) == [(0, 101), (1000, 1201)]
 
 
 class TestPrepareSequenceOutput:

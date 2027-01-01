@@ -66,16 +66,14 @@ class OptimizeProbeCoverage(TmUniformityMixin, luigi.Task):
     def run_optimal(self, threads: int, time_limit: int):
         """Run the optimal model by parallelizing non-overlapping segments."""
         index_block = 0
-        prev_probe = self.df.iloc[0]
+        block_end = self.df.iloc[0]["end"]
         blocks = []
 
         for _, probe in self.df.iterrows():
-            if not is_overlapping(
-                (prev_probe["start"], prev_probe["end"]),
-                (probe["start"], probe["end"]),
-            ):
+            # A long probe can reach past later, shorter ones
+            if probe["start"] > block_end:
                 index_block += 1
-            prev_probe = probe
+            block_end = max(block_end, probe["end"])
             blocks.append(index_block)
         self.df["block"] = blocks
 
@@ -106,9 +104,9 @@ class OptimizeProbeCoverage(TmUniformityMixin, luigi.Task):
         fill those positions with clean probes instead of leaving gaps.
         """
         verification = self._genome_verification(fasta_path)
-        if not verification or not verification["flagged"]:
+        flagged = set(verification.get("flagged", ()))
+        if not flagged:
             return sequences
-        flagged = set(verification["flagged"])
         if len(flagged) == len(sequences):
             self.logger.warning(
                 "Every candidate has a genomic BLAST hit; keeping them for optimization."
@@ -121,7 +119,7 @@ class OptimizeProbeCoverage(TmUniformityMixin, luigi.Task):
         return [seq for seq in sequences if seq.id not in flagged]
 
     @staticmethod
-    def _genome_verification(fasta_path: str) -> dict | None:
+    def _genome_verification(fasta_path: str) -> dict:
         """CleanUpOutput's genome BLAST check on a candidate FASTA."""
         from .cleanup import CleanUpOutput
 
@@ -136,6 +134,7 @@ class OptimizeProbeCoverage(TmUniformityMixin, luigi.Task):
         O(L²) alignment) and upper-triangle-only to halve comparisons.
         """
         assigned_rows = self.df[self.df["name"].isin(assigned)]
+        assigned = assigned_rows["name"].tolist()  # same order as the sequences
         assigned_sequences = assigned_rows["sequence"].values
         n = len(assigned_sequences)
 

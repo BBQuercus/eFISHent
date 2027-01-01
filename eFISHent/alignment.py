@@ -15,6 +15,7 @@ from .config import GeneralConfig, ProbeConfig, SequenceConfig
 from .indexing import BuildBowtie2Index, BuildBowtieIndex
 from .off_target_annotation import AnnotationOffTargetFilterMixin
 from .off_target_genome import GenomeOffTargetFilterMixin
+from .prepare_sequence import PrepareSequence
 from .rdna_filter import FilterRibosomalRNA
 
 
@@ -24,6 +25,7 @@ class AlignProbeCandidates(
     """Align all probe candidates to the reference genome and filter."""
 
     logger = logging.getLogger("custom-logger")
+    hit_limit: int | None = None  # hits per probe that the aligner reports
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -57,6 +59,14 @@ class AlignProbeCandidates(
         )
         self.has_transcriptome = bool(GeneralConfig().reference_transcriptome)
 
+    @classmethod
+    def separate(cls) -> "AlignProbeCandidates":
+        """A new task with the settings of now, without the files and hits of another use.
+
+        AlignProbeCandidates() returns the same object every time, because luigi keeps it.
+        """
+        return type.__call__(cls)
+
     def requires(self):
         if self.aligner == "bowtie2":
             index_task = BuildBowtie2Index()
@@ -67,7 +77,7 @@ class AlignProbeCandidates(
             probe_task = FilterRibosomalRNA()
         else:
             probe_task = BasicFiltering()
-        tasks = {"probes": probe_task, "bowtie": index_task}
+        tasks = {"probes": probe_task, "bowtie": index_task, "target": PrepareSequence()}
         if self.has_expression_filter or self.has_intergenic_filter or self.has_rrna_filter or self.has_pseudogene_filter:
             from .indexing import PrepareAnnotationFile
             tasks["annotation"] = PrepareAnnotationFile()
@@ -92,7 +102,9 @@ class AlignProbeCandidates(
         """Align probes to the reference genome.
 
         Takes a fasta file as input (which will be converted to fastq).
-        Saves a sam file with alignments.
+        Saves a sam file with alignments: for an endogenous gene all of them, or
+        hit_limit per probe if that is set. Otherwise a probe with more than
+        max_off_targets hits is saved as unaligned.
         """
         # Convert fasta to fastq - bowtie only allows uses fastq inputs
         fname_fastq = self.fname_fasta.rstrip("a") + "q"
@@ -104,7 +116,10 @@ class AlignProbeCandidates(
 
         # Actual alignment with -m to only return alignments with >m hits
         alignments = str(max(self.max_off_targets + 1, 1))
-        endo_exo_param = [] if self.is_endogenous else ["-m", alignments]
+        if self.hit_limit:
+            reported = ["-k", str(self.hit_limit)]
+        else:
+            reported = [*([] if self.is_endogenous else ["-m", alignments]), "--all"]
         args_bowtie = [
             "bowtie",
             fname_fastq,
@@ -112,10 +127,9 @@ class AlignProbeCandidates(
             self.fname_genome,
             "--threads",
             str(threads),
-            *endo_exo_param,
+            *reported,
             "--sam",
             self.fname_sam,
-            "--all",
         ]
         self.logger.debug(f"Running bowtie with - {' '.join(args_bowtie)}")
         from .console import spinner
@@ -140,7 +154,7 @@ class AlignProbeCandidates(
             for record in Bio.SeqIO.parse(self.fname_fasta, "fasta"):
                 out.write(f">{record.id}\n{record.seq}\n")
 
-        k_value = str(max(self.max_off_targets + 2, 100))
+        k_value = str(self.hit_limit or max(self.max_off_targets + 2, 100))
 
         # Adaptive seed length: use shorter seeds for short probes (<=22nt)
         # to avoid the blind spot where -L 20 makes Bowtie2 non-functional
@@ -248,7 +262,8 @@ class AlignProbeCandidates(
         thermodynamic rescue to evaluate probes against the same filtered hits).
         """
         df = self.parse_raw_pysam(self._view_filtered_sam())
-        df = self._drop_partial_alignments(df)
+        if self.is_endogenous:  # otherwise df holds the unmapped probes
+            df = self._drop_partial_alignments(df)
         self._warn_if_all_exogenous_unmapped(df)
         df = self._filter_pre_count_off_targets(df)
 
@@ -276,7 +291,7 @@ class AlignProbeCandidates(
         20+nt probes — these won't stably hybridize. Keep only alignments
         where >=80% of the probe is matched.
         """
-        if self.aligner != "bowtie2" or not self.is_endogenous or df.empty:
+        if self.aligner != "bowtie2" or df.empty:
             return df
 
         pre_filter = len(df)
@@ -313,6 +328,8 @@ class AlignProbeCandidates(
         """Remove hits that should not count towards a probe's off-targets."""
         if self.no_alternative_loci:
             df = df[~df["rname"].str.contains("_alt")]
+        # The filters below may remove a probe's own place; no other hit takes its role then
+        self._all_hits = df
 
         # Remove hits in repetitive/masked regions before counting
         if self.mask_repeats and self.is_endogenous:
@@ -350,19 +367,18 @@ class AlignProbeCandidates(
             )
             return df
 
-        group_sizes = df.groupby("qname").size()
-        return df[
-            df["qname"].isin(
-                group_sizes[group_sizes <= self.max_off_targets + 1].index
-            )
-        ]
+        off_targets = df.loc[~self._own_sites(df), "qname"].value_counts()
+        too_many = off_targets[off_targets > self.max_off_targets].index
+        return df[~df["qname"].isin(too_many)]
 
     def run(self):
         util.log_stage_start(self.logger, "AlignProbeCandidates")
         # Naming
         self.fname_fasta = self.input()["probes"].path
+        self.fname_target = self.input()["target"].path
         self.fname_sam = os.path.splitext(self.fname_fasta)[0] + ".sam"
         self.fname_genome = util.get_genome_name()
+        self._all_hits = self._loci = None
         self.logger.info(
             f"Aligning with {self.aligner} against {os.path.basename(self.fname_genome)}"
         )
@@ -392,7 +408,8 @@ class AlignProbeCandidates(
 
         # Save output
         sequences = list(Bio.SeqIO.parse(self.fname_fasta, "fasta"))
-        candidates = [seq for seq in sequences if seq.id in df_sam["qname"].unique()]
+        kept = set(df_sam["qname"])
+        candidates = [seq for seq in sequences if seq.id in kept]
         self.logger.debug(df_sam["qname"].values)
         util.log_and_check_candidates(
             self.logger, "AlignProbeCandidates", len(candidates), len(sequences)

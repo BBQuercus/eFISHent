@@ -105,6 +105,14 @@ def print_warning(message: str) -> None:
         console.print(f"[warning]Warning:[/warning] {message}")
 
 
+def warn(logger: logging.Logger, message: str) -> None:
+    """Warn so that the message stays (print_warning shows it for one step only)."""
+    if is_silent():
+        logger.warning(message)
+    else:
+        console.print(f"[warning]Warning:[/warning] {message}")
+
+
 def print_error_panel(title: str, message: str, hint: str | None = None) -> None:
     """Display an error in a formatted panel."""
     # Stop live display before showing error so it doesn't interfere

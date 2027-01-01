@@ -245,15 +245,17 @@ class PrepareSequence(RegionSelectionMixin, luigi.Task):
             )
         sequences = list(Bio.SeqIO.parse(input_file, format="fasta"))
         sequence = self.select_sequence(sequences)
-        sequence = self.select_strand(sequence, SequenceConfig().is_plus_strand)
+        # All later steps compare and count uppercase letters (soft-masked FASTA is lowercase)
+        sequence.seq = sequence.seq.upper()
 
-        # Apply region selection if specified
+        # Exon positions refer to the sequence as given, so cut before turning the strand
         target_regions = getattr(SequenceConfig(), "target_regions", "exon")
         if target_regions != "exon":
             gene_name = SequenceConfig().gene_name or util.get_gene_name(hashed=False)
             sequence = self._apply_region_selection(
                 sequence, target_regions, gene_name
             )
+        sequence = self.select_strand(sequence, SequenceConfig().is_plus_strand)
 
         self.logger.info(f'Selected sequence and strand called "{sequence.id}".')
         Bio.SeqIO.write(sequence, self.output().path, format="fasta")

@@ -134,6 +134,18 @@ def _overlaps_other_assigned(
     return False
 
 
+def _binds_other_assigned(alt, search: _TmSwapSearch, skip_idx: int) -> bool:
+    """Check if an alternative would stick to another assigned probe (--sequence-similarity)."""
+    from .optimization import is_binding
+
+    similarity = ProbeConfig().sequence_similarity
+    if similarity <= 0:
+        return False
+    others = set(search.assigned) - {search.assigned[skip_idx]}
+    sequences = search.df.loc[search.df["name"].isin(others), "sequence"]
+    return any(is_binding(str(alt.seq), other, similarity / 100) for other in sequences)
+
+
 def _find_best_tm_alternative(
     search: _TmSwapSearch,
     skip_idx: int,
@@ -144,10 +156,11 @@ def _find_best_tm_alternative(
     """Find the best alternative probe with lower Tm deviation."""
     best_alt = None
     best_alt_deviation = current_deviation
+    spacing = ProbeConfig().spacing
 
     for alt in search.unassigned:
         alt_start = int(alt.id.split("-")[-1])
-        alt_end = alt_start + len(alt)
+        alt_end = alt_start + len(alt) + spacing
 
         # Alternative must be at a nearby position (overlapping region)
         if alt_end < probe_start or alt_start > probe_end:
@@ -159,6 +172,10 @@ def _find_best_tm_alternative(
             continue
 
         alt_deviation = search.deviation(alt.seq)
+        if alt_deviation < best_alt_deviation and _binds_other_assigned(
+            alt, search, skip_idx
+        ):
+            continue
         if alt_deviation < best_alt_deviation:
             best_alt = alt
             best_alt_deviation = alt_deviation

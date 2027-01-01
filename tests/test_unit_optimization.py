@@ -711,8 +711,8 @@ def test_accessibility_mixed_structure(mock_fold):
             "length": [20],
         }
     )
-    # Create a structure where the probe binding region is half paired
-    structure = "." * 100 + "(" * 10 + "." * 10 + ")" * 80
+    # Create a structure (as long as the folded window) where the probe binding region is half paired
+    structure = "." * 100 + "(" * 10 + "." * 10 + ")" * 10 + "." * 90
     mock_fold.return_value = structure
     scores = compute_accessibility_scores(df, target_seq)
     assert 0.0 < scores.iloc[0] < 1.0
@@ -789,7 +789,7 @@ def _records(*names):
 @pytest.mark.parametrize(
     "verification, kept",
     [
-        (None, ["a", "b", "c"]),  # BLAST unavailable
+        ({"not_run": "no BLAST"}, ["a", "b", "c"]),
         ({"flagged": {}}, ["a", "b", "c"]),
         ({"flagged": {"b": 2}}, ["a", "c"]),
         ({"flagged": {"a": 1, "b": 1, "c": 1}}, ["a", "b", "c"]),  # never drop everything

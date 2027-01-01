@@ -80,7 +80,7 @@ def _build_probe_table(
         if has_recommendation:
             rec = str(row.get("recommendation", ""))
             rec_style = {"PASS": "[green]PASS[/green]", "FLAG": "[yellow]FLAG[/yellow]", "FAIL": "[red]FAIL[/red]"}
-            cells.append(rec_style.get(rec, rec))
+            cells.append(rec_style.get(rec.split("(")[0], rec))
         cells.append(quality)
         table.add_row(*cells)
 

@@ -174,7 +174,8 @@ def _format_recommendation_breakdown(probe_df: pd.DataFrame) -> str | None:
     """Summarize PASS/FLAG/FAIL recommendation counts from probe data."""
     if "recommendation" not in probe_df.columns:
         return None
-    counts = probe_df["recommendation"].value_counts()
+    # "FLAG(low_quality)" -> "FLAG"
+    counts = probe_df["recommendation"].str.split("(").str[0].value_counts()
     parts = []
     for label, style in _RECOMMENDATION_STYLES.items():
         n = counts.get(label, 0)
@@ -216,6 +217,11 @@ def _build_stats_table(summary: dict, probe_df: pd.DataFrame | None) -> Table:
 
 def _build_verification_summary(verification: dict) -> Text:
     """Build a Rich Text summary of BLAST verification results."""
+    if "not_run" in verification:
+        text = Text(" BLAST Verification\n", style="bold")
+        text.append(f"  Not run: {verification['not_run']}", style="yellow")
+        return text
+
     total = verification["total"]
     clean = verification["clean"]
     flagged = verification.get("flagged", {})

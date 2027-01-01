@@ -246,7 +246,7 @@ class CleanUpOutput(
         self._verification = self._run_blast_verification(
             self.output()["fasta"].path
         )
-        if self._verification and self._verification["flagged"]:
+        if self._verification.get("flagged"):
             flagged_names = set(self._verification["flagged"].keys())
             pre_count = len(df)
             df = df[~df["name"].isin(flagged_names)].reset_index(drop=True)

@@ -179,6 +179,13 @@ def collect_flags(df: pd.DataFrame) -> list[str]:
         multi_ot = (df["off_targets"] > 0).sum()
         if multi_ot > 0:
             flags.append(f"{multi_ot} probe(s) have genome off-target hits")
+    if "off_targets_lower_bound" in df.columns:
+        at_least = df["off_targets_lower_bound"].sum()
+        if at_least > 0:
+            flags.append(
+                f"{at_least} probe(s) can have more off-targets than counted: "
+                "the aligner's list of hits is full"
+            )
 
     # Cross-hybridization
     binding_pairs = count_binding_pairs(df["sequence"].values)

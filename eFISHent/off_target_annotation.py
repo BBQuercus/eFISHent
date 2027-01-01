@@ -9,6 +9,7 @@ import pandas as pd
 from . import constants
 from .config import ProbeConfig
 from .indexing import read_annotation
+from .off_target_genes import match_gene_ids, strip_version
 
 
 class AnnotationOffTargetFilterMixin:
@@ -52,8 +53,7 @@ class AnnotationOffTargetFilterMixin:
                 "Please ensure the first two colums are of type string and number/float/int, respectively. "
             ) from e
 
-        # Remove potential version numbers
-        df["gene_id"] = df["gene_id"].apply(lambda x: x.split(".")[0])
+        df["gene_id"] = df["gene_id"].map(strip_version)
         return df
 
     @property
@@ -64,9 +64,11 @@ class AnnotationOffTargetFilterMixin:
     @property
     def norm_table(self) -> pd.DataFrame:
         """Merge gtf and count table."""
+        gtf, counts = self.gtf_table, self.count_table
+        gene_ids = match_gene_ids(counts["gene_id"], gtf["gene_id"].dropna().unique())
+        counts["gene_id"] = counts["gene_id"].map(gene_ids)
         df = pd.merge(
-            self.count_table, self.gtf_table, how="left", on="gene_id",
-            validate="many_to_many",
+            counts, gtf, how="left", on="gene_id", validate="many_to_many",
         ).dropna()
         return df
 
@@ -258,7 +260,10 @@ class AnnotationOffTargetFilterMixin:
         return df_sam
 
     def filter_expression_off_targets(self, df_sam: pd.DataFrame) -> pd.DataFrame:
-        """Remove probes aligning to highly expressed off-target genes."""
+        """Remove probes aligning to highly expressed off-target genes.
+
+        The probe's own place in the genome is a hit too, but no off-target.
+        """
         self.fname_count = self.encode_count_table
         self.fname_gtf = self.input()["annotation"].path
 
@@ -276,7 +281,7 @@ class AnnotationOffTargetFilterMixin:
 
         # For each alignment, find overlapping genes
         probes_to_remove = set()
-        for _, row in df_sam.iterrows():
+        for _, row in df_sam[~self._own_sites(df_sam)].iterrows():
             chrom = row["rname"]
             pos = int(row["pos"])
             # Find genes overlapping this position
