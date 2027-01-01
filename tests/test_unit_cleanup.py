@@ -820,9 +820,9 @@ def test_blast_final_probes_no_blastn(mock_which, task_cleanup):
 
 @patch("shutil.which", return_value=None)
 def test_blast_verification_no_tools(mock_which, task_cleanup):
-    """Should return None when BLAST tools are not available."""
+    """Should say so when BLAST tools are not available."""
     result = task_cleanup._run_blast_verification("/fake/probes.fasta")
-    assert result is None
+    assert result == {"not_run": "BLAST+ is not installed"}
 
 
 # ---------------------------------------------------------------------------

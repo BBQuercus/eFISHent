@@ -789,7 +789,7 @@ def _records(*names):
 @pytest.mark.parametrize(
     "verification, kept",
     [
-        (None, ["a", "b", "c"]),  # BLAST unavailable
+        ({"not_run": "no BLAST"}, ["a", "b", "c"]),
         ({"flagged": {}}, ["a", "b", "c"]),
         ({"flagged": {"b": 2}}, ["a", "c"]),
         ({"flagged": {"a": 1, "b": 1, "c": 1}}, ["a", "b", "c"]),  # never drop everything

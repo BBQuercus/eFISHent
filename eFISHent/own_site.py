@@ -1,19 +1,26 @@
-"""Tell a probe's own place in the genome from its off-target hits."""
+"""Tell a probe's own place in the genome from its off-target hits.
+
+A hit is the probe's own place only if that is certain. In doubt it counts as an
+off-target: a lost probe costs less than an off-target that nobody sees.
+"""
 
 import re
 from dataclasses import dataclass
+from functools import cached_property
 
 import Bio.Seq
+import numpy as np
 import pandas as pd
 
 from . import constants
 
 TILE_LENGTH = 24
-MAX_TILES = 400  # long genes get fewer tiles per base
+MAX_TILES = 1_000  # long targets get fewer tiles per base
 MAX_TILE_HITS = 20  # tiles in repeats do not help to find the gene
 MIN_INTRON = 20
 MAX_INTRON = 1_500_000
-TOLERANCE = 5  # bases by which a hit may lie before its place
+MIN_PIECE = 100  # bases of the target that a locus must have; less can be chance
+TOLERANCE = 5  # bases by which a hit may lie beside its place (small indels)
 
 
 @dataclass(frozen=True)
@@ -29,18 +36,55 @@ class Anchor:
     in_target: int
     position: int
 
-    def can_precede(self, other: "Anchor") -> bool:
-        """Check if other lies further along the same gene.
+    @property
+    def shift(self) -> int:
+        """The same for all anchors of one exon."""
+        return self.position - self.in_target
 
-        The genome may have an intron in between, the target an insert such as a tag.
+
+@dataclass(frozen=True)
+class Locus:
+    """A place in the genome with a large part of the target, as tiles in their order."""
+
+    tiles: tuple[Anchor, ...]
+    step: int  # distance between two tiles in the target
+
+    @cached_property
+    def explained(self) -> set[int]:
+        """Tiles that fit this locus: those found there and those that an intron splits.
+
+        With the split ones, a processed copy (no introns) does not beat its gene.
         """
-        in_genome = other.position - self.position
-        return other.in_target >= self.in_target and -TOLERANCE <= in_genome <= MAX_INTRON
+        found = {tile.in_target for tile in self.tiles}
+        most = 2 * max(TILE_LENGTH // self.step, 1)  # two junctions, a short exon between
+        for a, b in zip(self.tiles, self.tiles[1:]):
+            between = range(a.in_target + self.step, b.in_target, self.step)
+            if b.shift - a.shift >= MIN_INTRON and len(between) <= most:
+                found.update(between)
+        return found
 
-    def has_intron_before(self, other: "Anchor") -> bool:
-        """Check if the genome has clearly more bases up to other than the target."""
-        in_target = other.in_target - self.in_target
-        return other.position - self.position - in_target >= MIN_INTRON
+    def covers(self, start: int, length: int) -> bool:
+        first, last = self.tiles[0].in_target, self.tiles[-1].in_target
+        return first - TILE_LENGTH <= start and start + length <= last + 2 * TILE_LENGTH
+
+    def _around(self, start: int, length: int) -> tuple[Anchor, Anchor]:
+        """The last tile up to the start and the first one up to the end of a piece."""
+        tiles, end = self.tiles, start + length
+        before = next((t for t in reversed(tiles) if t.in_target <= start), tiles[0])
+        after = next((t for t in tiles if t.in_target + TILE_LENGTH >= end), tiles[-1])
+        return before, after
+
+    def fits(self, hit: Anchor, length: int) -> bool:
+        """Check if hit continues the exon of a neighbouring tile."""
+        first = self.tiles[0]
+        return (hit.chrom, hit.is_reverse) == (first.chrom, first.is_reverse) and any(
+            abs(hit.shift - tile.shift) <= TOLERANCE
+            for tile in self._around(hit.in_target, length)
+        )
+
+    def has_intron_at(self, start: int, length: int) -> bool:
+        before, after = self._around(start, length)
+        return after.shift - before.shift >= MIN_INTRON
 
 
 def _anchor(hit, in_target: int, length: int, same_strand: bool = True) -> Anchor:
@@ -57,71 +101,81 @@ def tile_step(target: str) -> int:
 
 def tile_target(target: str) -> dict[str, str]:
     """Cut the target into overlapping pieces; each name is the position in the target."""
-    step = tile_step(target)
     tiles = {
         str(start): target[start : start + TILE_LENGTH].upper()
-        for start in range(0, len(target) - TILE_LENGTH + 1, step)
+        for start in range(0, max(len(target) - TILE_LENGTH, 0) + 1, tile_step(target))
     }
     return {name: tile for name, tile in tiles.items() if "N" not in tile}
 
 
-def _score(gene: list[Anchor], step: int) -> int:
-    """Number of tiles, with those that an intron splits.
+def _longest_chain(in_target: np.ndarray, position: np.ndarray) -> list[int]:
+    """Indices of the most tiles in order along one gene, with as few jumps as possible.
 
-    Without them a processed copy, which has no introns, could win against its gene.
+    Sorted by in_target. The genome may have an intron between two tiles, the
+    target an insert such as a tag.
     """
-    split = sum(
-        min((b.in_target - a.in_target) // step - 1, TILE_LENGTH // step)
-        for a, b in zip(gene, gene[1:])
-        if a.has_intron_before(b)
-    )
-    return len(gene) + split
+    per_tile = 1_000_000  # one more tile is worth more than any number of jumps
+    value = np.full(len(in_target), per_tile)
+    previous = np.full(len(in_target), -1)
+    for i in range(1, len(in_target)):
+        in_genome = position[i] - position[:i]
+        step = in_target[i] - in_target[:i]
+        in_order = (step > 0) & (in_genome >= -TOLERANCE) & (in_genome <= MAX_INTRON)
+        if in_order.any():
+            is_jump = np.abs(in_genome - step) > TOLERANCE
+            gain = np.where(in_order, value[:i] - is_jump, -1)
+            previous[i] = gain.argmax()
+            value[i] += gain.max()
+    chain = [int(value.argmax())]
+    while previous[chain[-1]] >= 0:
+        chain.append(int(previous[chain[-1]]))
+    return chain[::-1]
 
 
-def find_gene(df_tiles: pd.DataFrame, step: int = TILE_LENGTH // 3) -> list[Anchor]:
-    """Find the place in the genome that has most of the target's tiles in order.
+def find_loci(df_tiles: pd.DataFrame, target: str) -> list[Locus]:
+    """Find the places in the genome that have much of the target, the best one first.
 
-    df_tiles are the (nearly) full-length hits of tile_target(), step is the
-    distance between two tiles.
+    df_tiles are the perfect hits of tile_target(target). Besides the gene, its
+    copies and the parts of a fusion or circular RNA are loci.
     """
     hits = df_tiles.groupby("qname")["pos"].transform("size")
-    groups: dict[tuple[str, bool], list[Anchor]] = {}
+    groups: dict[tuple[str, bool], set[Anchor]] = {}
     for hit in df_tiles[hits <= MAX_TILE_HITS].itertuples():
-        anchor = _anchor(hit, int(hit.qname), TILE_LENGTH)
-        groups.setdefault((anchor.chrom, anchor.is_reverse), []).append(anchor)
+        anchor = _anchor(hit, int(hit.qname), min(TILE_LENGTH, len(target)))
+        groups.setdefault((anchor.chrom, anchor.is_reverse), set()).add(anchor)
 
-    best: list[Anchor] = []
-    for anchors in groups.values():
-        anchors = sorted(set(anchors), key=lambda a: (a.in_target, a.position))
-        lengths = [1] * len(anchors)
-        previous = [-1] * len(anchors)
-        for i, anchor in enumerate(anchors):
-            for j in range(i):
-                if (
-                    lengths[j] >= lengths[i]
-                    and anchors[j].in_target < anchor.in_target
-                    and anchors[j].can_precede(anchor)
-                ):
-                    lengths[i], previous[i] = lengths[j] + 1, j
-        i = lengths.index(max(lengths))
-        chain = []
-        while i >= 0:
-            chain.append(anchors[i])
-            i = previous[i]
-        chain.reverse()
-        if _score(chain, step) > _score(best, step):
-            best = chain
-    return best
+    loci = []
+    step = tile_step(target)
+    fewest_tiles = (min(MIN_PIECE, len(target) / 2) - TILE_LENGTH) / step + 1
+    for group in groups.values():
+        anchors = sorted(group, key=lambda a: (a.in_target, a.position))
+        while anchors:
+            chain = _longest_chain(
+                np.array([a.in_target for a in anchors]), np.array([a.position for a in anchors])
+            )
+            locus = Locus(tuple(anchors[i] for i in chain), step)
+            if len(locus.explained) < fewest_tiles:
+                break
+            loci.append(locus)
+            used = set(chain)
+            anchors = [anchor for i, anchor in enumerate(anchors) if i not in used]
+    # The last parts make the order of equal loci independent of the aligner
+    return sorted(
+        loci,
+        key=lambda locus: (
+            -len(locus.explained), locus.tiles[0].chrom, locus.tiles[0].is_reverse,
+            locus.tiles[0].position,
+        ),
+    )
 
 
-def is_chance(gene: list[Anchor], n_tiles: int) -> bool:
-    """Check if the target is foreign: a large genome has one short piece of any sequence.
+def is_in_genome(loci: list[Locus], target: str) -> bool:
+    """Check if the loci have at least half of the target.
 
-    Tiles of one piece overlap each other. A target with few tiles can be a real one
-    whose other tiles cross exon junctions.
+    A foreign gene can share a piece with the genome, such as a common 3' UTR.
     """
-    one_piece = bool(gene) and gene[-1].in_target - gene[0].in_target < TILE_LENGTH
-    return one_piece and n_tiles >= 10
+    found = set().union(*(locus.explained for locus in loci))
+    return len(found) * 2 >= max(len(tile_target(target)), 1)
 
 
 def _position_in_target(probe: str, target: str) -> tuple[int, bool] | None:
@@ -144,15 +198,41 @@ def _position_in_target(probe: str, target: str) -> tuple[int, bool] | None:
     return (start, same_strand) if mismatches <= 3 else None
 
 
+def _own_hit(hits: dict[int, Anchor], start: int, length: int, loci: list[Locus]) -> int | None:
+    """Key of the hit at the probe's own place, None if there is none or a doubt.
+
+    The place is in the best locus that covers the probe.
+    """
+    near = [locus for locus in loci if locus.covers(start, length)]
+    if not near:
+        return None
+    best = near[0]
+    own = [key for key, hit in hits.items() if best.fits(hit, length)]
+    if not own:
+        return None
+    for other in near[1:]:
+        if any(other.fits(hit, length) for hit in hits.values()):
+            continue
+        # The target can come from the other locus, where this probe has no hit: two
+        # equal loci, or a gene with an intron at this place and best is its processed copy
+        is_equal = len(other.explained) == len(best.explained)
+        is_gene = (
+            2 * len(other.explained) >= len(best.explained)
+            and other.has_intron_at(start, length)
+            and not best.has_intron_at(start, length)
+        )
+        if is_equal or is_gene:
+            return None
+    return min(own)
+
+
 def find_own_sites(
-    df_sam: pd.DataFrame, probes: dict[str, str], target: str, gene: list[Anchor]
+    df_sam: pd.DataFrame, probes: dict[str, str], target: str, loci: list[Locus]
 ) -> pd.Series:
     """Mark the hit of each probe that is its own place in the genome.
 
-    That is the hit which fits in its order between the tiles of the gene (from
-    find_gene), otherwise the first hit: a part of a fusion or of a circular RNA
-    lies apart from the rest. Probes from another sequence and probes across an
-    exon junction have no own place, so all of their hits are off-targets.
+    loci come from find_loci(). Probes from another sequence and probes across
+    an exon junction have no own place, so all of their hits are off-targets.
     """
     target = target.upper()
     is_own = pd.Series(False, index=df_sam.index)
@@ -161,19 +241,11 @@ def find_own_sites(
         if place is None:
             continue
         start, same_strand = place
-        before = [tile for tile in gene if tile.in_target <= start][-1:]
-        after = [tile for tile in gene if tile.in_target >= start][:1]
-        for hit in hits.itertuples():
-            anchor = _anchor(hit, start, len(probes[name]), same_strand)
-            if (
-                gene
-                and (anchor.chrom, anchor.is_reverse) == (gene[0].chrom, gene[0].is_reverse)
-                and all(tile.can_precede(anchor) for tile in before)
-                and all(anchor.can_precede(tile) for tile in after)
-            ):
-                is_own[hit.Index] = True
-                break
-        else:
-            if not (before and after and before[0].has_intron_before(after[0])):
-                is_own[hits.index[0]] = True
+        length = len(probes[name])
+        anchors = {
+            hit.Index: _anchor(hit, start, length, same_strand) for hit in hits.itertuples()
+        }
+        own = _own_hit(anchors, start, length, loci)
+        if own is not None:
+            is_own[own] = True
     return is_own

@@ -31,11 +31,21 @@ from .kmers import BuildJellyfishIndex, get_max_kmer_counts_batch
 from .prepare_sequence import PrepareSequence
 from .secondary_structure import get_free_energy
 
+# Hits per probe that the aligner lists; a probe with more gets a lower bound
+HIT_LIMIT = 1_000
+
 
 class AnalyzeProbeset(luigi.Task):
-    """Analysis of a probe set with summary stats, plots, and CSV output."""
+    """Analysis of a probe set with summary stats, plots, and CSV output.
+
+    It always runs: the names of its files do not tell the settings.
+    """
 
     logger = logging.getLogger("custom-logger")
+    _is_done = False
+
+    def complete(self):
+        return self._is_done
 
     def requires(self):
         aligner = ProbeConfig().aligner
@@ -51,10 +61,8 @@ class AnalyzeProbeset(luigi.Task):
         return tasks
 
     def output(self):
-        return luigi.LocalTarget(
-            os.path.splitext(os.path.basename(RunConfig().analyze_probeset))[0]
-            + "_analysis.pdf"
-        )
+        name = os.path.splitext(os.path.basename(RunConfig().analyze_probeset))[0]
+        return luigi.LocalTarget(os.path.join(util.get_output_dir(), f"{name}_analysis.pdf"))
 
     @property
     def gene(self):
@@ -133,7 +141,11 @@ class AnalyzeProbeset(luigi.Task):
         return df
 
     def _compute_off_targets(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Align probes and compute off-target counts."""
+        """Align probes and compute off-target counts.
+
+        off_targets_lower_bound marks probes whose list of hits is full. In a large
+        genome, matches of a part of the probe (not counted) can fill it.
+        """
         from .alignment import AlignProbeCandidates
 
         task = AlignProbeCandidates()
@@ -141,24 +153,25 @@ class AnalyzeProbeset(luigi.Task):
         task.fname_sam = os.path.splitext(task.fname_fasta)[0] + "_analysis.sam"
         task.fname_genome = util.get_genome_name()
         task.is_endogenous = SequenceConfig().is_endogenous
-        aligner = ProbeConfig().aligner
-        # Bowtie reports probes with more hits than this as unaligned
-        task.max_off_targets = 20 if aligner == "bowtie2" else 10_000
-
-        if aligner == "bowtie2":
+        task.hit_limit = HIT_LIMIT
+        if ProbeConfig().aligner == "bowtie2":
             task.align_probes_bowtie2(threads=GeneralConfig().threads)
         else:
             task.align_probes(threads=GeneralConfig().threads)
 
         # Mapped records only, with the same minimum match as in the probe design
         df_sam = task.parse_raw_pysam(pysam.view(task.fname_sam, "--exclude-flags", "4"))
+        is_full = df["name"].map(df_sam["qname"].value_counts()) >= HIT_LIMIT
         df_sam = task._drop_partial_alignments(df_sam)
+        if task.no_alternative_loci:
+            df_sam = df_sam[~df_sam["rname"].str.contains("_alt")]
         counts = df_sam.groupby("qname").size()
         df["off_targets"] = df["name"].map(counts).fillna(0).astype(int)
         # A probe across an exon junction has no own site among the hits
         task.fname_target = self.input()["sequence"].path
         own = set(df_sam.loc[task._own_sites(df_sam), "qname"])
         df["off_targets"] -= df["name"].isin(own).astype(int)
+        df["off_targets_lower_bound"] = is_full
 
         # Clean up temp files
         if os.path.isfile(task.fname_sam):
@@ -223,7 +236,7 @@ class AnalyzeProbeset(luigi.Task):
             "g_quadruplex", "g_quadruplet_count", "low_complexity",
         ]
         if "off_targets" in df.columns:
-            cols.append("off_targets")
+            cols += ["off_targets", "off_targets_lower_bound"]
         if "quality" in df.columns:
             cols.append("quality")
         out_cols = [c for c in cols if c in df.columns]
@@ -367,3 +380,4 @@ class AnalyzeProbeset(luigi.Task):
         self.build_figure(df)
 
         os.remove(self.input()["sequence"].path)
+        self._is_done = True

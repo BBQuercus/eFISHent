@@ -9,6 +9,8 @@ import Bio.SeqIO
 import pandas as pd
 
 from .config import GeneralConfig, ProbeConfig, SequenceConfig
+from .console import warn
+from .own_site import TOLERANCE
 
 
 class GenomeVerificationMixin:
@@ -49,29 +51,34 @@ class GenomeVerificationMixin:
             return None
         return db_path
 
-    def _run_blast_verification(self, probes_fasta: str) -> dict | None:
+    def _not_run(self, reason: str) -> dict:
+        """Result of a check that failed to run; tells the user."""
+        warn(self.logger, f"The genome BLAST check did not run: {reason}")
+        return {"not_run": reason}
+
+    def _run_blast_verification(self, probes_fasta: str) -> dict:
         """Cross-validate final probes with BLAST against the reference genome.
 
         Uses a different algorithm than Bowtie2 alignment to independently
         verify probe specificity. Only counts near-full-length matches
         (>= 75% of probe length at >= 90% identity) as significant hits.
-        Returns None if the check did not run: BLAST is not available, or the
-        transcriptome BLAST decides on off-targets (default max_off_targets of
-        an endogenous gene), where genome hits do not count and the search
-        would take minutes.
+        Returns total, clean, flagged and max_expected, or the reason as not_run:
+        an error, no BLAST, or the transcriptome BLAST decides on off-targets
+        (default max_off_targets of an endogenous gene), where genome hits do not
+        count and the search would take minutes.
         """
         if (
             GeneralConfig().reference_transcriptome
             and ProbeConfig().max_off_targets == 0
             and SequenceConfig().is_endogenous
         ):
-            return None
+            return {"not_run": "the transcriptome check decides on off-targets"}
         if not shutil.which("blastn") or not shutil.which("makeblastdb"):
-            return None
+            return self._not_run("BLAST+ is not installed")
 
         genome = os.path.abspath(GeneralConfig().reference_genome)
-        if not genome or not os.path.isfile(genome):
-            return None
+        if not os.path.isfile(genome):
+            return self._not_run(f"{genome} is missing")
 
         self._verification_tmpdir = None
         try:
@@ -80,7 +87,7 @@ class GenomeVerificationMixin:
             max_expected = max_off + (1 if is_endogenous else 0)
             db_path = self._ensure_genome_blast_db(genome)
             if db_path is None:
-                return None
+                return self._not_run("the BLAST database of the genome could not be built")
             hits_per_probe = self._count_genomic_hits(probes_fasta, db_path)
 
             probes = [r.id for r in Bio.SeqIO.parse(probes_fasta, "fasta")]
@@ -100,8 +107,7 @@ class GenomeVerificationMixin:
                 "max_expected": max_expected,
             }
         except Exception as e:
-            self.logger.debug(f"BLAST verification failed: {e}")
-            return None
+            return self._not_run(str(e))
         finally:
             if self._verification_tmpdir:
                 shutil.rmtree(self._verification_tmpdir, ignore_errors=True)
@@ -133,7 +139,10 @@ class GenomeVerificationMixin:
             cols = ["qseqid", "sseqid", "pident", "length", "mismatch",
                     "gapopen", "qstart", "qend", "sstart", "send", "qlen"]
             if os.path.getsize(blast_out) > 0:
-                df_blast = pd.read_csv(blast_out, sep="\t", header=None, names=cols)
+                df_blast = pd.read_csv(
+                    blast_out, sep="\t", header=None, names=cols,
+                    dtype={"qseqid": str, "sseqid": str},  # chromosomes can be called 1
+                )
             else:
                 df_blast = pd.DataFrame(columns=cols)
 
@@ -149,8 +158,11 @@ class GenomeVerificationMixin:
         if ProbeConfig().no_alternative_loci:
             sig = sig[~sig["sseqid"].str.contains("_alt")]
 
-        # Count unique genomic loci per probe
-        # Group by chromosome + 1kb-binned position to deduplicate
-        sig = sig.copy()
-        sig["locus"] = sig["sseqid"] + ":" + (sig["sstart"] // 1000).astype(str)
-        return sig.groupby("qseqid")["locus"].nunique().to_dict()
+        # Count the sites per probe: where its first base lies, on each strand. BLAST can
+        # report one site twice, a few bases apart
+        is_reverse = sig["sstart"] > sig["send"]
+        to_first_base = (sig["qstart"] - 1).where(is_reverse, 1 - sig["qstart"])
+        sites = sig.assign(is_reverse=is_reverse, first_base=sig["sstart"] + to_first_base)
+        sites = sites.sort_values(["qseqid", "sseqid", "is_reverse", "first_base"])
+        distance = sites.groupby(["qseqid", "sseqid", "is_reverse"])["first_base"].diff()
+        return sites[~(distance <= TOLERANCE)].groupby("qseqid").size().to_dict()

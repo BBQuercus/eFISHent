@@ -217,6 +217,11 @@ def _build_stats_table(summary: dict, probe_df: pd.DataFrame | None) -> Table:
 
 def _build_verification_summary(verification: dict) -> Text:
     """Build a Rich Text summary of BLAST verification results."""
+    if "not_run" in verification:
+        text = Text(" BLAST Verification\n", style="bold")
+        text.append(f"  Not run: {verification['not_run']}", style="yellow")
+        return text
+
     total = verification["total"]
     clean = verification["clean"]
     flagged = verification.get("flagged", {})

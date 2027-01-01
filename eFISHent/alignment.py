@@ -25,6 +25,7 @@ class AlignProbeCandidates(
     """Align all probe candidates to the reference genome and filter."""
 
     logger = logging.getLogger("custom-logger")
+    hit_limit: int | None = None  # hits per probe that the aligner reports
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -93,7 +94,9 @@ class AlignProbeCandidates(
         """Align probes to the reference genome.
 
         Takes a fasta file as input (which will be converted to fastq).
-        Saves a sam file with alignments.
+        Saves a sam file with alignments: for an endogenous gene all of them, or
+        hit_limit per probe if that is set. Otherwise a probe with more than
+        max_off_targets hits is saved as unaligned.
         """
         # Convert fasta to fastq - bowtie only allows uses fastq inputs
         fname_fastq = self.fname_fasta.rstrip("a") + "q"
@@ -105,7 +108,10 @@ class AlignProbeCandidates(
 
         # Actual alignment with -m to only return alignments with >m hits
         alignments = str(max(self.max_off_targets + 1, 1))
-        endo_exo_param = [] if self.is_endogenous else ["-m", alignments]
+        if self.hit_limit:
+            reported = ["-k", str(self.hit_limit)]
+        else:
+            reported = [*([] if self.is_endogenous else ["-m", alignments]), "--all"]
         args_bowtie = [
             "bowtie",
             fname_fastq,
@@ -113,10 +119,9 @@ class AlignProbeCandidates(
             self.fname_genome,
             "--threads",
             str(threads),
-            *endo_exo_param,
+            *reported,
             "--sam",
             self.fname_sam,
-            "--all",
         ]
         self.logger.debug(f"Running bowtie with - {' '.join(args_bowtie)}")
         from .console import spinner
@@ -141,7 +146,7 @@ class AlignProbeCandidates(
             for record in Bio.SeqIO.parse(self.fname_fasta, "fasta"):
                 out.write(f">{record.id}\n{record.seq}\n")
 
-        k_value = str(max(self.max_off_targets + 2, 100))
+        k_value = str(self.hit_limit or max(self.max_off_targets + 2, 100))
 
         # Adaptive seed length: use shorter seeds for short probes (<=22nt)
         # to avoid the blind spot where -L 20 makes Bowtie2 non-functional

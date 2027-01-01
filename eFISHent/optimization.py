@@ -104,9 +104,9 @@ class OptimizeProbeCoverage(TmUniformityMixin, luigi.Task):
         fill those positions with clean probes instead of leaving gaps.
         """
         verification = self._genome_verification(fasta_path)
-        if not verification or not verification["flagged"]:
+        flagged = set(verification.get("flagged", ()))
+        if not flagged:
             return sequences
-        flagged = set(verification["flagged"])
         if len(flagged) == len(sequences):
             self.logger.warning(
                 "Every candidate has a genomic BLAST hit; keeping them for optimization."
@@ -119,7 +119,7 @@ class OptimizeProbeCoverage(TmUniformityMixin, luigi.Task):
         return [seq for seq in sequences if seq.id not in flagged]
 
     @staticmethod
-    def _genome_verification(fasta_path: str) -> dict | None:
+    def _genome_verification(fasta_path: str) -> dict:
         """CleanUpOutput's genome BLAST check on a candidate FASTA."""
         from .cleanup import CleanUpOutput
 

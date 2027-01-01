@@ -179,57 +179,37 @@ class SelfHitMatcher:
     or if its ID (with or without version suffix) is a known target transcript.
     """
 
-    def __init__(
-        self, patterns: list[str], transcript_ids: set[str], cli_gene_name: str = ""
-    ):
+    def __init__(self, patterns: list[str], transcript_ids: set[str]):
         self.patterns = patterns
         self.transcript_ids = transcript_ids
-        self.cli_gene_name = cli_gene_name
-        self.match_cli_substring = False
-
-    def promote(self, transcript_ids: set[str]) -> None:
-        """Count transcripts as self, and --gene-name anywhere in an ID."""
-        self.transcript_ids.update(transcript_ids)
-        self.match_cli_substring = bool(self.cli_gene_name)
-
-    def _matches_name(self, sid_lower: str) -> bool:
-        if any(re.search(p, sid_lower) for p in self.patterns):
-            return True
-        return self.match_cli_substring and self.cli_gene_name in sid_lower
 
     def __call__(self, sseqid: str) -> bool:
         sid_lower = sseqid.lower()
-        if self._matches_name(sid_lower):
+        if any(re.search(p, sid_lower) for p in self.patterns):
             return True
         base = strip_version(sid_lower)
         return sid_lower in self.transcript_ids or base in self.transcript_ids
 
 
-def _phantom_self_transcripts(
+def _look_alike_transcripts(
     df_blast: pd.DataFrame, n_probes: int, is_self_hit: SelfHitMatcher
-) -> set[str]:
-    """Find non-self transcripts that are alternative annotations of the target.
+) -> list[str]:
+    """Find transcripts of other names that can be the target itself, best match first.
 
-    If a non-self transcript hits >=50% of all probes at 100% identity over
-    at least MIN_SELF_LOCUS_MATCH_LENGTH nt, it is almost certainly a
-    read-through or pseudogene overlay of the target, not a true off-target.
-    Shorter perfect matches are chance hits and do not count.
+    They hit >=50% of all probes at 100% identity over at least
+    MIN_SELF_LOCUS_MATCH_LENGTH nt: a read-through of the target, or the same
+    sequence in another gene. Shorter perfect matches are chance hits.
     """
     if n_probes == 0:
-        return set()
+        return []
     perfect_hits = df_blast[
         (df_blast["pident"] >= 100.0)
         & (df_blast["gapopen"] == 0)
         & (df_blast["length"] >= MIN_SELF_LOCUS_MATCH_LENGTH)
     ]
-    if perfect_hits.empty:
-        return set()
-    phantom_counts = (
-        perfect_hits[~perfect_hits["sseqid"].apply(is_self_hit)]
-        .groupby("sseqid")["qseqid"]
-        .nunique()
-    )
-    return set(phantom_counts[phantom_counts >= n_probes * 0.5].index.str.lower())
+    counts = perfect_hits.groupby("sseqid")["qseqid"].nunique()
+    counts = counts[counts >= n_probes * 0.5].sort_values(ascending=False, kind="stable")
+    return [str(name) for name in counts.index if not is_self_hit(str(name))]
 
 
 def _off_target_hits(
@@ -516,17 +496,52 @@ class TranscriptomeFiltering(luigi.Task):
         if cli_gene_name:
             names.append(cli_gene_name)
         is_self_hit = SelfHitMatcher(
-            [name_pattern(name) for name in names], self_transcript_ids, cli_gene_name
+            [name_pattern(name) for name in names], self_transcript_ids
         )
-
-        phantom_self = _phantom_self_transcripts(df_blast, n_probes, is_self_hit)
-        if phantom_self:
-            self.logger.debug(
-                f"Auto-promoted {len(phantom_self)} transcripts to self-hit "
-                f"(≥50% of probes hit at 100% identity): {phantom_self}"
-            )
-            is_self_hit.promote(phantom_self)
+        look_alikes = _look_alike_transcripts(df_blast, n_probes, is_self_hit)
+        if look_alikes:
+            has_own = any(is_self_hit(str(name)) for name in df_blast["sseqid"].unique())
+            own = self._look_alikes_of_target(look_alikes, self_transcript_ids, has_own)
+            is_self_hit.transcript_ids |= {name.lower() for name in own}
         return is_self_hit, tx_map
+
+    def _look_alikes_of_target(
+        self, look_alikes: list[str], target_ids: set[str], has_own: bool
+    ) -> set[str]:
+        """Choose the look-alikes that are the target, by their place in the annotation.
+
+        Without annotation they are taken as the target only if no transcript has its
+        name (has_own), else there would be no probes. Every guess is told to the user.
+        """
+        from .config import SequenceConfig
+        from .console import warn
+
+        def names(transcripts):
+            return ", ".join(transcripts[:5]) + (", ..." if len(transcripts) > 5 else "")
+
+        annotation = GeneralConfig().reference_annotation
+        own: set[str] = set()
+        if SequenceConfig().is_endogenous and annotation:
+            from .gene_annotation import transcripts_at_locus
+
+            own = transcripts_at_locus(look_alikes, target_ids, annotation)
+        elif SequenceConfig().is_endogenous and not has_own:
+            warn(
+                self.logger,
+                f"No transcript has the name of the target, so those that match most probes "
+                f"are taken as the target: {names(look_alikes)}. If one is another gene, its "
+                "off-targets are not counted. --reference-annotation or --gene-name settles it.",
+            )
+            return set(look_alikes)
+        others = [name for name in look_alikes if name not in own]
+        if others:
+            warn(
+                self.logger,
+                f"These transcripts match at least half of the probes, but nothing shows that "
+                f"they are the target, so they count as off-targets: {names(others)}. "
+                "If they are the target, give their gene with --gene-name.",
+            )
+        return own
 
     def _gtf_self_transcripts(self, search_names, gene_name_clean):
         """Map transcripts to genes with the GTF and find the target's transcripts.

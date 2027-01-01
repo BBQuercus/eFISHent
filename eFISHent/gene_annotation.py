@@ -66,6 +66,53 @@ def build_transcript_gene_map(gtf_path: str) -> dict[str, str]:
     return mapping
 
 
+def transcripts_at_locus(
+    candidates: list[str], target_ids: set[str], gtf_path: str
+) -> set[str]:
+    """Find the candidates that share exon bases with the target's transcripts.
+
+    Without an exon of target_ids in the annotation (the sequence file can have a free
+    name), the first annotated candidate stands for the target.
+    """
+    from .indexing import read_annotation
+
+    wanted = {strip_version(name).lower() for name in [*target_ids, *candidates]}
+    df = read_annotation(
+        _prepared_annotation(gtf_path),
+        ["feature", "transcript_id", "seqname", "start", "end"],
+    )
+    df = df[df["feature"] == "exon"]
+    ids = {name: strip_version(str(name)).lower() for name in df["transcript_id"].unique()}
+    df = df[df["transcript_id"].isin([name for name, key in ids.items() if key in wanted])]
+    exons: dict[str, list[tuple[str, int, int]]] = {}
+    for name, *exon in zip(df["transcript_id"], df["seqname"], df["start"], df["end"]):
+        exons.setdefault(ids[name], []).append(tuple(exon))
+
+    keys = {name: strip_version(name).lower() for name in candidates}
+    target = [exon for name in target_ids for exon in exons.get(strip_version(name).lower(), [])]
+    if not target:
+        target = next((exons[key] for key in keys.values() if key in exons), [])
+    return {
+        name
+        for name, key in keys.items()
+        if any(
+            chrom == other and start <= other_end and other_start <= end
+            for chrom, start, end in exons.get(key, [])
+            for other, other_start, other_end in target
+        )
+    }
+
+
+def _prepared_annotation(gtf_path: str) -> str:
+    """Path of the prepared parquet annotation; prepares it if it is missing."""
+    path = gtf_path if gtf_path.endswith((".parquet", ".parq")) else gtf_path + ".parq"
+    if not os.path.isfile(path):
+        from .indexing import PrepareAnnotationFile
+
+        PrepareAnnotationFile().prepare_gtf_file(gtf_path, path)
+    return path
+
+
 def _transcript_map(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
     """Map transcript IDs to gene names.
 

@@ -16,6 +16,8 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from eFISHent.cleanup import CleanUpOutput
+
 _DEPS = os.path.expanduser("~/.local/efishent/deps/bin")
 _PATH = f"{_DEPS}{os.pathsep}{os.environ.get('PATH', '')}"
 _TOOLS = ("bowtie2", "bowtie2-build", "jellyfish", "blastn", "makeblastdb")
@@ -118,6 +120,16 @@ class World:
         self.run("--sequence-file", self.fasta(f"{name}.fasta", {name: seq}), *FAST, *args)
         (table,) = [f for f in self.path.glob(f"{name}_*.csv") if not f.stem.endswith("_counts")]
         return pd.read_csv(table)
+
+    def analyse(self, name: str, seq: str, targets: dict[str, str], *args: object) -> pd.DataFrame:
+        """Analyse one probe against each piece in targets; the report's table by probe name."""
+        probes = self.fasta("probes.fasta", {key: revcomp(piece) for key, piece in targets.items()})
+        self.run(
+            "--sequence-file", self.fasta(f"{name}.fasta", {name: seq}),
+            "--analyze-probeset", probes, *args,
+        )
+        folder = args[args.index("--output-dir") + 1] if "--output-dir" in args else "."
+        return pd.read_csv(self.path / folder / "probes_analysis.csv").set_index("name")
 
     def candidates_after_alignment(self) -> list[str]:
         """Sequences that passed the off-target count (run with --save-intermediates)."""
@@ -261,6 +273,68 @@ def test_analysis_does_not_count_the_own_site(world):
     assert table["off_targets"].to_dict() == {"sites0": 0, "sites1": 1, "sites2": 1}
 
 
+def test_junction_probe_has_no_own_site(world):
+    """Its hits count: in a full processed copy, which looks like the gene, and in an intron."""
+    mrna = splice(world.plus)
+    junctions = [150, 270]  # on the mRNA
+    targets = {
+        "exon": mrna[40:62],
+        "copy": mrna[junctions[0] - 11 : junctions[0] + 11],
+        "intron": mrna[junctions[1] - 11 : junctions[1] + 11],
+    }
+    world.plant(mrna)
+    inside_intron = PLUS_START + EXONS[1][1] + 15
+    chrom = world.chroms["chrA"]
+    world.chroms["chrA"] = (
+        chrom[:inside_intron] + targets["intron"] + chrom[inside_intron + 22 :]
+    )
+    table = world.analyse("PLUSG", mrna, targets)
+    assert table["off_targets"].to_dict() == {"exon": 1, "copy": 1, "intron": 2}
+
+
+def test_short_stretches_do_not_make_a_gene_endogenous(world):
+    """Two pieces of a foreign gene in the genome are off-targets of their probes."""
+    pieces = {"first": world.foreign[100:140], "second": world.foreign[400:440]}
+    world.plant(pieces["first"])
+    world.plant(pieces["second"], offset=2_000)
+    targets = {name: piece[9:31] for name, piece in pieces.items()}
+    table = world.analyse("FOREIGN", world.foreign, targets)
+    assert table["off_targets"].to_dict() == {"first": 1, "second": 1}
+
+
+@pytest.mark.parametrize("aligner", ["bowtie2", "bowtie"])
+def test_analysis_marks_counts_that_stop_at_the_limit(world, aligner):
+    """A probe with more hits than the aligner lists has a lower bound, never 0."""
+    if aligner == "bowtie" and not shutil.which("bowtie", path=_PATH):
+        pytest.skip("needs bowtie")
+    targets = {"often": world.foreign[20:42], "once": world.foreign[100:122]}
+    world.plant(targets["once"])
+    world.chroms["chrC"] = (targets["often"] + "ACGTTGCA") * 10_005
+    table = world.analyse(
+        "FOREIGN", world.foreign, targets, "--is-endogenous", False, "--aligner", aligner
+    )
+    assert table.loc["often", "off_targets"] >= 1_000
+    assert table["off_targets_lower_bound"].to_dict() == {"often": True, "once": False}
+    assert table.loc["once", "off_targets"] == 1
+
+
+def test_analysis_ignores_alternative_loci_on_request(world):
+    targets = {"exon": world.plus[40:62]}
+    world.chroms["chrA_alt"] = world.chroms["chrA"][4_000:7_000]
+    args = ("PLUSG", splice(world.plus), targets)
+    assert world.analyse(*args)["off_targets"].tolist() == [1]
+    assert world.analyse(*args, "--no-alternative-loci", True)["off_targets"].tolist() == [0]
+
+
+def test_analysis_runs_again_with_other_settings(world):
+    """Results lie in the output directory, and no older result stands for a new one."""
+    args = ("PLUSG", splice(world.plus), {"exon": world.plus[40:62]}, "--output-dir")
+    first = world.analyse(*args, "one")["TM"].tolist()
+    assert world.analyse(*args, "two", "--na-concentration", 100)["TM"].tolist() < first
+    assert world.analyse(*args, "one", "--na-concentration", 100)["TM"].tolist() < first
+    assert list(world.path.glob("probes_analysis*")) == []
+
+
 @pytest.mark.parametrize("target", ["tagged", "fusion", "circular"])
 def test_target_in_pieces_keeps_its_probes(world, target):
     """Every piece binds at its own place, even if the genome has no place for the whole."""
@@ -325,8 +399,81 @@ def test_alternative_locus_takes_no_probes(world):
     assert len(ignored) >= len(plain) > 5
 
 
+def _copy_gene(length: int) -> str:
+    """Annotation of COPYG, a gene of its own on chrB with the first bases of an mRNA."""
+    ids = 'gene_id "ID_COPYG00001"; gene_name "COPYG"; transcript_id "TX_COPYG";'
+    return "".join(
+        f"chrB\ttest\t{kind}\t{PLANT_START + 1}\t{PLANT_START + length}\t.\t+\t.\t{ids}\n"
+        for kind in ("gene", "transcript", "exon")
+    )
+
+
+@pytest.mark.parametrize("annotation", [True, False])
+def test_identical_transcript_of_another_gene_counts(world, annotation):
+    """COPYG shares most of the probes with PLUSG, but it lies elsewhere in the genome."""
+    mrna = splice(world.plus)
+    shared = 360  # of 520
+    world.plant(mrna[:shared])
+    transcripts = {"TX_PLUSG": mrna, "TX_COPYG": mrna[:shared], "TX_MINUSG": splice(world.minus)}
+    args = ["--reference-transcriptome", world.fasta("transcripts.fa", transcripts)]
+    if annotation:
+        args += ["--reference-annotation", world.gtf(_copy_gene(shared))]
+    found = sites(mrna, world.design("PLUSG", mrna, *args))
+    assert found
+    assert [site for site in found if site[1] <= shared] == []
+
+
+def test_transcript_at_the_same_place_is_the_target(world):
+    """READG reads through PLUSG: the same RNA under another name is no off-target."""
+    mrna = splice(world.plus)
+    lines = [
+        f"chrA\ttest\texon\t{PLUS_START + start + 1}\t{PLUS_START + end}\t.\t+\t.\t"
+        'gene_id "ID_READG00001"; gene_name "READG"; transcript_id "TX_READG";\n'
+        for start, end in EXONS[:3]
+    ]
+    transcripts = {"TX_PLUSG": mrna, "TX_READG": mrna[:390], "TX_MINUSG": splice(world.minus)}
+    probes = world.design(
+        "PLUSG", mrna,
+        "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
+        "--reference-annotation", world.gtf("".join(lines)),
+    )
+    assert [site for site in sites(mrna, probes) if site[1] <= 390]
+
+
+def test_target_known_by_its_place_only(world):
+    """The sequence has a free name and there is no annotation: this is said, not hidden."""
+    mrna = splice(world.plus)
+    transcripts = {"TX_1": mrna, "TX_2": splice(world.minus)}
+    world.fasta("construct.fasta", {"construct": mrna})
+    result = world.run(
+        "--sequence-file", "construct.fasta", *FAST,
+        "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
+    )
+    assert "TX_1" in result.stdout
+    assert "--reference-annotation" in result.stdout
+
+
+@pytest.mark.parametrize("names", [("chrA", "chrB"), ("1", "2")])
+def test_genome_check_counts_sites_that_lie_close_together(tmp_path, monkeypatch, names):
+    """Two sites 302 bases apart are two, on chromosomes with any name."""
+    monkeypatch.setenv("PATH", _PATH)
+    rng = random.Random(2)
+    site, gap = random_dna(rng, 24), random_dna(rng, 278)
+    both_strands = site + random_dna(rng, 60) + revcomp(site)
+    genome = {names[0]: random_dna(rng, 2_000) + site + gap + site, names[1]: both_strands}
+    database = tmp_path / "genome.fa"
+    database.write_text("".join(f">{name}\n{seq}\n" for name, seq in genome.items()))
+    subprocess.check_call(
+        ["makeblastdb", "-in", database, "-dbtype", "nucl", "-out", database],
+        stdout=subprocess.DEVNULL,
+    )
+    probes = tmp_path / "probes.fa"
+    probes.write_text(f">1\n{site}\n")
+    assert CleanUpOutput._count_genomic_hits(str(probes), str(database)) == {"1": 4}
+
+
 def test_report_claims_no_check_that_did_not_run(world):
-    """The genome BLAST check is skipped when the transcriptome decides; so is its line."""
+    """The genome BLAST check is skipped when the transcriptome decides; the report says so."""
     transcripts = {"TX_PLUSG": splice(world.plus), "TX_MINUSG": splice(world.minus)}
     args = [
         "--sequence-file", world.fasta("PLUSG.fasta", {"PLUSG": splice(world.plus)}),
@@ -339,7 +486,8 @@ def test_report_claims_no_check_that_did_not_run(world):
         "--reference-annotation", world.gtf(),
         "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
     )
-    assert "BLAST Verification" not in skipped.stdout
+    assert "probes verified" not in skipped.stdout
+    assert "Not run" in skipped.stdout
 
 
 @pytest.mark.parametrize("gene", ["plus", "minus"])

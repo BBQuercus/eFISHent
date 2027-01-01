@@ -11,6 +11,7 @@ import pytest
 
 from eFISHent import accessibility, updates
 from eFISHent.alignment import AlignProbeCandidates
+from eFISHent.basic_filtering import compute_off_target_tm
 from eFISHent.completion_report import _format_recommendation_breakdown
 from eFISHent.config import ProbeConfig
 from eFISHent.gene_annotation import build_transcript_gene_map
@@ -18,7 +19,8 @@ from eFISHent.indexing import PrepareAnnotationFile
 from eFISHent.off_target_genes import aggregate_off_target_genes
 from eFISHent.off_target_report import OffTargetReportMixin
 from eFISHent.optimization import OptimizeProbeCoverage, is_binding
-from eFISHent.own_site import find_gene, find_own_sites, tile_target
+from eFISHent.own_site import find_loci, find_own_sites, tile_target
+from eFISHent.region_selection import RegionSelectionMixin
 from eFISHent.util import create_data_table
 
 
@@ -207,14 +209,14 @@ def test_own_site_lies_in_order_with_the_gene(strand):
     # A processed copy of a part of the gene elsewhere on the chromosome
     copy = [(name, 90_000 + int(name), "24M", 0) for name in tile_target(GENE)
             if 120 <= int(name) <= 260]
-    gene = find_gene(_sam(*tiles, *copy))
+    loci = find_loci(_sam(*tiles, *copy), GENE)
     probes = {"exon": GENE[50:71], "clipped": GENE[230:270], "junction": GENE[190:211]}
     hits = _sam(
         hit("exon", 50, 21), ("exon", 40_000, "21M", 0),
         hit("clipped", 230, 40, shift=300), hit("clipped", 230, 40, clip=8),
         ("junction", 90_191, "21M", 0),
     )
-    assert find_own_sites(hits, probes, GENE, gene).tolist() == [True, False, False, True, False]
+    assert find_own_sites(hits, probes, GENE, loci).tolist() == [True, False, False, True, False]
 
 
 def test_processed_copy_does_not_win_against_its_gene():
@@ -226,17 +228,42 @@ def test_processed_copy_does_not_win_against_its_gene():
             if not any(t < j < t + 24 for j in junctions)]
     assert len(copy) > len(gene)
     hits = pd.concat([_sam(*copy).assign(rname="2"), _sam(*gene)], ignore_index=True)
-    assert {anchor.chrom for anchor in find_gene(hits)} == {"1"}
+    assert find_loci(hits, GENE)[0].tiles[0].chrom == "1"
+
+
+def test_probe_that_misses_one_of_two_equal_loci_has_no_own_site():
+    """The target can come from either place, whatever the order of the aligner's rows."""
+    places = {"1": 5_001, "2": 90_001}
+    tiles = pd.concat([_sam(*((name, pos + int(name), "24M", 0) for name in tile_target(GENE)))
+                       .assign(rname=chrom) for chrom, pos in places.items()], ignore_index=True)
+    probes = {"both": GENE[50:71], "one": GENE[100:121]}
+    hits = _sam(("both", 90_051, "21M", 0), ("both", 5_051, "21M", 0), ("one", 90_101, "21M", 0))
+    hits["rname"] = ["2", "1", "2"]
+    for rows in (tiles, tiles[::-1]):
+        own = find_own_sites(hits, probes, GENE, find_loci(rows, GENE))
+        assert own.tolist() == [False, True, False]
 
 
 def test_probe_with_a_mismatch_keeps_its_own_site():
     tiles = _sam(*((name, 5_001 + int(name), "24M", 0) for name in tile_target(GENE)))
-    gene = find_gene(tiles)
+    loci = find_loci(tiles, GENE)
     swapped = "A" if GENE[60] != "A" else "C"
     probe = GENE[50:60] + swapped + GENE[61:71]
     antisense = str(Bio.Seq.Seq(GENE[50:71]).reverse_complement())
     hits = _sam(("a", 5_051, "21M", 0), ("b", 5_051, "21M", 16))
-    assert find_own_sites(hits, {"a": probe, "b": antisense}, GENE, gene).all()
+    assert find_own_sites(hits, {"a": probe, "b": antisense}, GENE, loci).all()
+
+
+def test_order_of_the_annotation_does_not_choose_the_introns():
+    """Two transcripts with two exons each, and each keeps the intron of the other."""
+    a = [("A", 1, 100), ("A", 201, 500)]
+    b = [("B", 1, 300), ("B", 401, 500)]
+    spans = [
+        sorted(RegionSelectionMixin._exon_spans(
+            pd.DataFrame(rows, columns=["transcript_id", "start", "end"])))
+        for rows in (a + b, b + a)
+    ]
+    assert spans[0] == spans[1]
 
 
 @pytest.mark.parametrize("clip", [0, 4])
@@ -252,6 +279,37 @@ def test_tm_of_an_off_target_uses_the_aligned_bases(tmp_path, clip, reverse):
     task = AlignProbeCandidates()
     task.off_target_min_tm = 40
     assert task._is_significant_off_target(pysam.FastaFile(str(genome)), hit, 390, 10)
+
+
+def test_tm_rescue_counts_a_site_that_binds_better_than_the_own_one(tmp_path):
+    """The own site has a mismatch and melts first; only the other one counts."""
+    place = GENE[100:125]
+    own = place[:12] + str(Bio.Seq.Seq(place[12]).complement()) + place[13:]
+    genome = tmp_path / "genome.fa"
+    genome.write_text(f">1\n{GENE[:100]}{own}{GENE[125:]}\n>2\n{GENE}\n")
+    hits = pd.DataFrame({"qname": "p", "flag": "0", "rname": ["1", "2"], "pos": "101",
+                         "cigar": "25M", "seq": place})
+    na, formamide = ProbeConfig().na_concentration, ProbeConfig().formamide_concentration
+    melting = [compute_off_target_tm(place, seq, na, formamide) for seq in (own, place)]
+    assert melting[0] < melting[1]
+    task = AlignProbeCandidates()
+    task.max_off_targets, task.off_target_min_tm = 0, sum(melting) / 2
+    with patch("eFISHent.off_target_genome.GeneralConfig") as config:
+        config.return_value.reference_genome = str(genome)
+        assert task.filter_thermodynamic_off_targets(hits[:0], hits).empty
+
+
+@pytest.mark.parametrize("pos, masked", [(77, False), (78, True), (101, True), (102, False)])
+def test_repeat_mask_uses_the_positions_of_dustmasker(pos, masked):
+    """A hit of 24 bases and the mask 100 - 100: both count from 0 there, SAM from 1."""
+    task = AlignProbeCandidates()
+    hit = pd.DataFrame({"rname": ["1"], "pos": [str(pos)], "seq": [GENE[:24]]})
+    with (
+        patch("eFISHent.off_target_genome.shutil.which", return_value="dustmasker"),
+        patch.object(task, "_run_dustmasker"),
+        patch.object(task, "_load_masked_intervals", return_value={"1": ([100], [100])}),
+    ):
+        assert task.filter_masked_off_targets(hit).empty == masked
 
 
 def test_accessibility_folds_the_rna_and_not_the_probe_strand():

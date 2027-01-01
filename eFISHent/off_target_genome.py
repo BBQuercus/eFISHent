@@ -17,14 +17,8 @@ import pysam
 from . import constants, util
 from .basic_filtering import compute_off_target_tm
 from .config import GeneralConfig, ProbeConfig
-from .own_site import (
-    Anchor,
-    find_gene,
-    find_own_sites,
-    is_chance,
-    tile_step,
-    tile_target,
-)
+from .console import warn
+from .own_site import Locus, find_loci, find_own_sites, is_in_genome, tile_target
 
 
 class GenomeOffTargetFilterMixin:
@@ -41,8 +35,7 @@ class GenomeOffTargetFilterMixin:
     fname_target: str = ""  # target sequence in the direction of the probes
     no_alternative_loci: bool = False
     _all_hits: pd.DataFrame | None = None  # before hits in repeats, pseudogenes, ... go
-    _gene: list[Anchor] | None = None  # place of the target in the genome
-    _is_in_genome = True
+    _loci: list[Locus] | None = None  # places of the target in the genome, best first
 
     def _run_dustmasker(self) -> str:
         """Run dustmasker on the reference genome and cache results."""
@@ -99,7 +92,7 @@ class GenomeOffTargetFilterMixin:
         return masked
 
     def _is_in_masked_region(self, chrom: str, pos: int, length: int) -> bool:
-        """Check if an alignment position overlaps a masked region."""
+        """Check if an alignment (pos from 0, like the mask) overlaps a masked region."""
         if chrom not in self._masked_intervals:
             return False
         starts, ends = self._masked_intervals[chrom]
@@ -129,7 +122,7 @@ class GenomeOffTargetFilterMixin:
         total_before = len(df_sam)
         is_masked = df_sam.apply(
             lambda row: self._is_in_masked_region(
-                row["rname"], int(row["pos"]), len(str(row["seq"]))
+                row["rname"], int(row["pos"]) - 1, len(str(row["seq"]))
             ),
             axis=1,
         )
@@ -173,23 +166,29 @@ class GenomeOffTargetFilterMixin:
         tm = compute_off_target_tm(probe_seq, target_seq, na, formamide)
         return tm >= self.off_target_min_tm
 
-    def _align(self, fasta: str, sam: str) -> pd.DataFrame:
-        """Align sequences like probes and return their (nearly) full-length hits."""
+    def _perfect_hits(self, sequences: dict[str, str]) -> pd.DataFrame:
+        """Align sequences like probes and return their hits without any mismatch."""
         task = copy.copy(self)
-        task.fname_fasta, task.fname_sam = fasta, sam
         threads = GeneralConfig().threads
-        if self.aligner == "bowtie2":
-            task.align_probes_bowtie2(threads=threads)
-        else:
-            task.align_probes(threads=threads)
-        df = self.parse_raw_pysam(pysam.view(sam, "--exclude-flags", "4"))
-        return self._drop_partial_alignments(df)
+        with tempfile.TemporaryDirectory() as folder:
+            task.fname_fasta = os.path.join(folder, "pieces.fasta")
+            task.fname_sam = os.path.join(folder, "pieces.sam")
+            with open(task.fname_fasta, "w") as f:
+                f.writelines(f">{name}\n{seq}\n" for name, seq in sequences.items())
+            if self.aligner == "bowtie2":
+                task.align_probes_bowtie2(threads=threads)
+            else:
+                task.align_probes(threads=threads)
+            records = pysam.view(task.fname_sam, "--exclude-flags", "4").split("\n")
+        df = self.parse_raw_pysam("\n".join(r for r in records if "\tNM:i:0" in r))
+        return df[df["cigar"] == df["qname"].map(lambda name: f"{len(sequences[name])}M")]
 
     def _own_sites(self, df_sam: pd.DataFrame) -> pd.Series:
         """Mark the hits that are the probe's own place in the genome.
 
         df_sam can be a part of _all_hits: a probe whose own place is not in it
-        has none there, so that all of its hits count as off-targets.
+        has none there, so that all of its hits count as off-targets. The same holds
+        for a target that the genome does not have, which the user is told.
         Without the target sequence (fname_target) the first hit of every
         endogenous probe counts as such.
         """
@@ -198,23 +197,22 @@ class GenomeOffTargetFilterMixin:
         if not self.fname_target:
             return ~df_sam["qname"].duplicated()
         target = str(Bio.SeqIO.read(self.fname_target, "fasta").seq)
-        if self._gene is None:
-            self._gene, tiles = [], tile_target(target)
-            if tiles:
-                with tempfile.TemporaryDirectory() as folder:
-                    fasta = os.path.join(folder, "tiles.fasta")
-                    with open(fasta, "w") as f:
-                        f.writelines(f">{n}\n{s}\n" for n, s in tiles.items())
-                    df_tiles = self._align(fasta, os.path.join(folder, "tiles.sam"))
-                if self.no_alternative_loci:
-                    df_tiles = df_tiles[~df_tiles["rname"].str.contains("_alt")]
-                self._gene = find_gene(df_tiles, tile_step(target))
-                self._is_in_genome = not df_tiles.empty and not is_chance(self._gene, len(tiles))
-        if not self._is_in_genome:
-            return pd.Series(False, index=df_sam.index)
+        if self._loci is None:
+            df_tiles = self._perfect_hits(tile_target(target))
+            if self.no_alternative_loci:
+                df_tiles = df_tiles[~df_tiles["rname"].str.contains("_alt")]
+            self._loci = find_loci(df_tiles, target)
+            if not is_in_genome(self._loci, target):
+                self._loci = []
+                warn(
+                    self.logger,
+                    "Less than half of the target sequence was found in the reference genome, "
+                    "so every genome hit of a probe counts as an off-target. "
+                    "For a foreign gene, use --is-endogenous False.",
+                )
         probes = {seq.id: str(seq.seq) for seq in Bio.SeqIO.parse(self.fname_fasta, "fasta")}
         hits = df_sam if self._all_hits is None else self._all_hits
-        own = hits[find_own_sites(hits, probes, target, self._gene)]
+        own = hits[find_own_sites(hits, probes, target, self._loci)]
         place = ["qname", "rname", "pos", "flag"]
         is_own = pd.MultiIndex.from_frame(df_sam[place]).isin(pd.MultiIndex.from_frame(own[place]))
         return pd.Series(is_own, index=df_sam.index)
@@ -257,18 +255,16 @@ class GenomeOffTargetFilterMixin:
 
         na = ProbeConfig().na_concentration
         formamide = ProbeConfig().formamide_concentration
-        with_own_site = set(df_pre_count.loc[self._own_sites(df_pre_count), "qname"])
+        df_off_targets = df_pre_count[~self._own_sites(df_pre_count)]
         rescued = []
 
         for probe_name in removed_probes:
-            hits = df_pre_count[df_pre_count["qname"] == probe_name]
-
-            # Evaluate each off-target hit (skip self-hit for endogenous)
+            hits = df_off_targets[df_off_targets["qname"] == probe_name]
             significant_count = sum(
                 self._is_significant_off_target(genome, hit, na, formamide)
                 for _, hit in hits.iterrows()
             )
-            if significant_count <= self.max_off_targets + (probe_name in with_own_site):
+            if significant_count <= self.max_off_targets:
                 rescued.append(probe_name)
 
         genome.close()

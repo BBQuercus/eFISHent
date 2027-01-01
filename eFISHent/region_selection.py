@@ -62,7 +62,7 @@ class RegionSelectionMixin:
     def _exon_spans(exons: pd.DataFrame) -> list[tuple[int, int]]:
         """Exons of all transcripts of a gene as half-open genome intervals.
 
-        The transcript with the most exons proposes the introns. An exon of
+        The transcript with the most exons (then the longest) proposes the introns. An exon of
         another transcript inside an intron counts as exon. One that covers a whole
         intron is a retained intron, and that intron stays one, unless more
         transcripts keep it than splice it out.
@@ -77,7 +77,10 @@ class RegionSelectionMixin:
             name: {(end, start) for (_, end), (start, _) in zip(own, own[1:])}
             for name, own in ((name, sorted(own)) for name, own in transcripts.items())
         }
-        primary = max(transcripts, key=lambda name: len(transcripts[name]))
+        primary = max(
+            sorted(transcripts),  # the order of the annotation must not decide
+            key=lambda name: (len(transcripts[name]), sum(b - a for a, b in transcripts[name])),
+        )
         for left, right in introns[primary]:
             covering = [span for span in spans if span[0] <= left and right <= span[1]]
             if len(covering) > sum((left, right) in own for own in introns.values()):
