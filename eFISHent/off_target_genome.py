@@ -32,6 +32,8 @@ class GenomeOffTargetFilterMixin:
     off_target_min_tm: float
     fname_fasta: str
     fname_target: str = ""  # target sequence in the direction of the probes
+    no_alternative_loci: bool = False
+    _all_hits: pd.DataFrame | None = None  # before hits in repeats, pseudogenes, ... go
     _gene: list[Anchor] | None = None  # place of the target in the genome
     _is_in_genome = True
 
@@ -179,6 +181,8 @@ class GenomeOffTargetFilterMixin:
     def _own_sites(self, df_sam: pd.DataFrame) -> pd.Series:
         """Mark the hits that are the probe's own place in the genome.
 
+        df_sam can be a part of _all_hits: a probe whose own place is not in it
+        has none there, so that all of its hits count as off-targets.
         Without the target sequence (fname_target) the first hit of every
         endogenous probe counts as such.
         """
@@ -195,12 +199,18 @@ class GenomeOffTargetFilterMixin:
                     with open(fasta, "w") as f:
                         f.writelines(f">{n}\n{s}\n" for n, s in tiles.items())
                     df_tiles = self._align(fasta, os.path.join(folder, "tiles.sam"))
+                if self.no_alternative_loci:
+                    df_tiles = df_tiles[~df_tiles["rname"].str.contains("_alt")]
                 self._is_in_genome = not df_tiles.empty
                 self._gene = find_gene(df_tiles, tile_step(target))
         if not self._is_in_genome:
             return pd.Series(False, index=df_sam.index)
         probes = {seq.id: str(seq.seq) for seq in Bio.SeqIO.parse(self.fname_fasta, "fasta")}
-        return find_own_sites(df_sam, probes, target, self._gene)
+        hits = df_sam if self._all_hits is None else self._all_hits
+        own = hits[find_own_sites(hits, probes, target, self._gene)]
+        place = ["qname", "rname", "pos", "flag"]
+        is_own = pd.MultiIndex.from_frame(df_sam[place]).isin(pd.MultiIndex.from_frame(own[place]))
+        return pd.Series(is_own, index=df_sam.index)
 
     def filter_thermodynamic_off_targets(
         self, df_sam: pd.DataFrame, df_pre_count: pd.DataFrame

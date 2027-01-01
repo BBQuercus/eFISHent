@@ -315,6 +315,8 @@ class AlignProbeCandidates(
         """Remove hits that should not count towards a probe's off-targets."""
         if self.no_alternative_loci:
             df = df[~df["rname"].str.contains("_alt")]
+        # The filters below may remove a probe's own place; no other hit takes its role then
+        self._all_hits = df
 
         # Remove hits in repetitive/masked regions before counting
         if self.mask_repeats and self.is_endogenous:

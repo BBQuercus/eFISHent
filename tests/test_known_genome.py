@@ -284,6 +284,36 @@ def test_design_counts_the_only_site_of_a_junction_probe(world, length):
     assert [probe for probe in candidates if revcomp(probe) in copy] == []
 
 
+def test_off_target_counts_where_the_own_site_is_ignored(world):
+    """An annotated pseudogene on the target's own locus must not excuse a hit elsewhere."""
+    mrna = splice(world.plus)
+    copy = mrna[:120]
+    world.plant(copy)
+    pseudogene = (
+        f"chrA\ttest\tgene\t{PLUS_START - 50}\t{PLUS_START + 160}\t.\t-\t.\t"
+        'gene_id "ID_PSEUDO00001"; gene_name "PSEUDO"; gene_biotype "processed_pseudogene";\n'
+    )
+    world.design(
+        "PLUSG", mrna,
+        "--reference-annotation", world.gtf(pseudogene),
+        "--max-kmers", 100, "--save-intermediates", True,
+    )
+    candidates = world.candidates_after_alignment()
+    assert candidates
+    assert [probe for probe in candidates if revcomp(probe) in copy] == []
+
+
+def test_alternative_locus_takes_no_probes(world):
+    """With --no-alternative-loci a second copy of the locus changes nothing."""
+    mrna = splice(world.plus)
+    plain = world.design("PLAIN", mrna)
+    world.chroms = {"chr1_KI_alt": world.chroms["chrA"][4_000:7_000], **world.chroms}
+    for path in world.path.glob("genome*"):
+        path.unlink()
+    ignored = world.design("PLUSG", mrna, "--no-alternative-loci", True, "--max-kmers", 100)
+    assert len(ignored) >= len(plain) > 5
+
+
 def test_report_claims_no_check_that_did_not_run(world):
     """The genome BLAST check is skipped when the transcriptome decides; so is its line."""
     transcripts = {"TX_PLUSG": splice(world.plus), "TX_MINUSG": splice(world.minus)}

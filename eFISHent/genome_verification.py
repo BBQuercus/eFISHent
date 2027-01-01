@@ -146,6 +146,9 @@ class GenomeVerificationMixin:
             & (df_blast["effective_len"] >= df_blast["qlen"] * 0.80)
         ]
 
+        if ProbeConfig().no_alternative_loci:
+            sig = sig[~sig["sseqid"].str.contains("_alt")]
+
         # Count unique genomic loci per probe
         # Group by chromosome + 1kb-binned position to deduplicate
         sig = sig.copy()
