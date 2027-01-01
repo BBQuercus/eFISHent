@@ -1,8 +1,6 @@
 """Small cases, each with one right answer, for the steps that choose, count and report probes."""
 
 import random
-import subprocess
-import sys
 from unittest.mock import patch
 
 import Bio.Seq
@@ -291,22 +289,6 @@ def test_printed_install_commands_use_bash(tmp_path, capsys):
     commands = [line for line in capsys.readouterr().out.splitlines() if "curl" in line]
     assert len(commands) == 2
     assert all(line.endswith("| bash") for line in commands)
-
-
-def test_failed_design_has_a_failing_exit_code(tmp_path):
-    """Job scripts see only the exit code."""
-    genome = tmp_path / "genome.fa"
-    genome.write_text(">chr\n" + "ACGTTGCAAC" * 30 + "\n")
-    for suffix in ("_15.jf", ".1.bt2"):
-        (tmp_path / f"genome{suffix}").touch()
-    gene = tmp_path / "gene.fasta"
-    gene.write_text(">gene\n" + "AT" * 100 + "\n")  # no candidate passes the GC filter
-    result = subprocess.run(
-        [sys.executable, "-m", "eFISHent", "-g", genome, "-seq", gene, "--silent"],
-        cwd=tmp_path, capture_output=True, text=True,
-    )
-    assert "No probes remaining" in result.stdout + result.stderr
-    assert result.returncode == 1
 
 
 def test_repeat_mask_finds_chromosomes_with_a_description(tmp_path):

@@ -373,6 +373,13 @@ def test_letter_case_of_the_sequence_does_not_matter(world):
     assert lower["sequence"].tolist() == upper["sequence"].tolist()
 
 
+def test_failed_design_has_a_failing_exit_code(world):
+    """Job scripts see only the exit code."""
+    gene = world.fasta("GENE.fasta", {"GENE": "AT" * 100})  # no candidate passes the GC filter
+    result = world.run("--sequence-file", gene, ok=False)
+    assert "No probes remaining" in result.stdout + result.stderr
+
+
 def test_no_probe_contains_an_unknown_base(world):
     """An N in the target has no complement that can be ordered."""
     seq = splice(world.plus)
