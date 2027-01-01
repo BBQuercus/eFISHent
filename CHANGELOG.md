@@ -1,12 +1,26 @@
 # Changelog
 
-## Unreleased
+## v0.0.20
 
-**Results can change.** To repeat an earlier design or analysis, use a fresh `--output-dir`: the same command in the same directory reuses the old files.
+**Some earlier results can be wrong. Check these before you use or order the probes:**
 
+| You used | What can be wrong | What to do |
+|----------|-------------------|------------|
+| `--target-regions intron` | Probes can bind exons, so they also light up the spliced mRNA | Compare the probes with the exons, or design again |
+| `--analyze-probeset` for a gene that is not in the genome (EGFP, Renilla) | The off-target count can be one too low | Analyse again with `--is-endogenous False` |
+| Any design | The gap between two probes can be smaller than `--spacing` | Look at `start` and `end` in the probe table. Such a pair still binds the right RNA |
+| `--mask-repeats` with an Ensembl genome, `--off-target-min-tm` (also set by the `relaxed` preset), `--accessibility-scoring` | The option had no effect or used wrong positions | Design again |
+| Gene IDs with a dot inside (*S. pombe*, *C. elegans*) with a transcriptome or count table | Off-targets in a gene with a similar ID can be missing | Design again |
+| A design without a transcriptome, `--encode-count-table`, `--analyze-probeset` | A probe across an exon junction can have one off-target that was not counted | Design again, or analyse the probes |
+
+**Use a new `--output-dir`** for each of these runs: the same command in the same directory reuses the old files.
+
+Other designs can change by a few probes, see the trial at the end.
+
+### Fixes
 - **Intron probes**: `--target-regions intron` took its positions from the plus strand of the genome, and after the sequence was already reversed. Probes could bind exons. Exons are now located by comparing the sequence with the reference genome, for genes on both strands, exons of all isoforms are left out (a retained intron stays an intron), and no probe bridges two introns. The input must be the unspliced gene. If the introns are unknown or there are none (spliced sequence such as an NCBI download, gene not in the annotation, single exon), the run stops with an error; before, it designed exon probes. `both` warns if the sequence is not recognised as an unspliced gene
 - **Off-target count of `--analyze-probeset`**: for a target that is not in the genome (`--is-endogenous False`) one real hit per probe was subtracted. Probes without any hit counted as one hit, and partial matches counted as full ones
-- **Probes across an exon junction** have no place of their own in the genome, but one hit was always taken as that place. The place of the target in the genome is now located, and only a hit there is the probe's own; all others count, in the design (without transcriptome), with `--off-target-min-tm`, in the expression filter and in `--analyze-probeset`
+- **Probes across an exon junction** have no place of their own in the genome, but one hit was always taken as that place. The place of the target in the genome is now located, and only a hit there is the probe's own; all others count, in the design (without transcriptome), with `--off-target-min-tm`, in the expression filter and in `--analyze-probeset`. A target made of pieces (tag, fusion, circular RNA) keeps one own place per probe
 - **Foreign gene without `--is-endogenous False`**: in a large genome, chance hits made a gene such as EGFP look as if it were part of the genome, and one real off-target per probe was not counted
 - **Own place ignored by a filter**: if a repeat, pseudogene or intergenic filter removed the probe's own place from the hits, a real off-target was taken as the own place and not counted. With `--no-alternative-loci`, the final genome check still counted `_alt` copies and rejected all probes
 - **Genes without a name** (35,851 of the genes in the human Ensembl annotation): each of their transcripts counted as a separate gene in the off-target burden that ranks the candidates, so some probes were passed over for no reason. The burden of these genes now counts once
@@ -14,7 +28,7 @@
 - **`--mask-repeats`** had no effect on genomes with a description after the chromosome name (all Ensembl files)
 - **"BLAST verification" in the report**: it was shown as passed when the check had not run (default settings with a transcriptome)
 - **`--off-target-min-tm`**: the genome filter compared some hits with the wrong strand or a shifted position
-- **Probe spacing and similarity**: the swap to a probe with a better Tm ignored `--spacing` and `--sequence-similarity`, and the similarity filter could remove the wrong probe of a pair
+- **Probe spacing and similarity**: the swap to a probe with a better Tm ignored `--spacing` and `--sequence-similarity`, and the similarity filter could remove the wrong probe of a pair. `--optimization-method optimal` could select overlapping probes when a long candidate covers shorter ones
 - **Expression**: the expression filter counted the target's own place in the genome as an off-target, and tab-separated `.txt` count tables gave no expression risk in the report
 - **Lower-case and unknown bases**: lower-case target sequences are read like upper-case ones, and no probe contains an N
 - **Accessibility scores** fold the RNA and not its reverse complement
