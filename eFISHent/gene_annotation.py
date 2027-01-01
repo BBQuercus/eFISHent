@@ -1,5 +1,6 @@
 """Map transcript IDs to gene names using GTF annotation files."""
 
+import gzip
 import logging
 import os
 import re
@@ -14,8 +15,11 @@ from .off_target_genes import (
     map_transcript_to_gene as map_transcript_to_gene,
 )
 from .off_target_genes import strip_version
+from .own_site import Transcript
 
 logger = logging.getLogger("custom-logger")
+
+_TRANSCRIPT_ID = re.compile(r'transcript_id "([^"]+)"')
 
 # Cache for transcript-to-gene mapping
 _transcript_gene_cache: dict[str, dict[str, str]] = {}
@@ -66,51 +70,32 @@ def build_transcript_gene_map(gtf_path: str) -> dict[str, str]:
     return mapping
 
 
-def transcripts_at_locus(
-    candidates: list[str], target_ids: set[str], gtf_path: str
-) -> set[str]:
-    """Find the candidates that share exon bases with the target's transcripts.
+def read_transcripts(names: Iterable[str], gtf_path: str) -> dict[str, Transcript]:
+    """Read where the exons of some transcripts lie, keyed by the given names.
 
-    Without an exon of target_ids in the annotation (the sequence file can have a free
-    name), the first annotated candidate stands for the target.
+    Versions and letter case of the IDs do not matter. A transcript is missing if the
+    GTF does not have it or has it in several places, such as on X and Y.
     """
-    from .indexing import read_annotation
-
-    wanted = {strip_version(name).lower() for name in [*target_ids, *candidates]}
-    df = read_annotation(
-        _prepared_annotation(gtf_path),
-        ["feature", "transcript_id", "seqname", "start", "end"],
-    )
-    df = df[df["feature"] == "exon"]
-    ids = {name: strip_version(str(name)).lower() for name in df["transcript_id"].unique()}
-    df = df[df["transcript_id"].isin([name for name, key in ids.items() if key in wanted])]
-    exons: dict[str, list[tuple[str, int, int]]] = {}
-    for name, *exon in zip(df["transcript_id"], df["seqname"], df["start"], df["end"]):
-        exons.setdefault(ids[name], []).append(tuple(exon))
-
-    keys = {name: strip_version(name).lower() for name in candidates}
-    target = [exon for name in target_ids for exon in exons.get(strip_version(name).lower(), [])]
-    if not target:
-        target = next((exons[key] for key in keys.values() if key in exons), [])
-    return {
-        name
-        for name, key in keys.items()
-        if any(
-            chrom == other and start <= other_end and other_start <= end
-            for chrom, start, end in exons.get(key, [])
-            for other, other_start, other_end in target
-        )
+    names = list(names)
+    keys = {name: strip_version(name).lower() for name in names}
+    wanted = set(keys.values())
+    exons: dict[str, dict[tuple[str, str], list[tuple[int, int]]]] = {}
+    opener = gzip.open if gtf_path.endswith(".gz") else open
+    with opener(gtf_path, "rt") as f:
+        for line in f:
+            if "\texon\t" not in line or not (match := _TRANSCRIPT_ID.search(line)):
+                continue
+            if (key := strip_version(match.group(1)).lower()) in wanted:
+                chrom, _, _, start, end, _, strand = line.split("\t", 7)[:7]
+                exons.setdefault(key, {}).setdefault((chrom, strand), []).append(
+                    (int(start), int(end))
+                )
+    found = {
+        key: Transcript.from_exons(*place, pieces)
+        for key, places in exons.items() if len(places) == 1
+        for place, pieces in places.items()
     }
-
-
-def _prepared_annotation(gtf_path: str) -> str:
-    """Path of the prepared parquet annotation; prepares it if it is missing."""
-    path = gtf_path if gtf_path.endswith((".parquet", ".parq")) else gtf_path + ".parq"
-    if not os.path.isfile(path):
-        from .indexing import PrepareAnnotationFile
-
-        PrepareAnnotationFile().prepare_gtf_file(gtf_path, path)
-    return path
+    return {name: found[key] for name, key in keys.items() if key in found}
 
 
 def _transcript_map(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
@@ -159,7 +144,7 @@ def _parse_parquet_gtf(parquet_path: str) -> dict[str, str]:
 
 def _transcript_and_gene(attrs: str) -> tuple[str, str] | None:
     """Extract transcript_id and gene_name (preferred) or gene_id from GTF attributes."""
-    tid_match = re.search(r'transcript_id "([^"]+)"', attrs)
+    tid_match = _TRANSCRIPT_ID.search(attrs)
     if not tid_match:
         return None
     gene_match = re.search(r'gene_name "([^"]+)"', attrs) or re.search(
@@ -172,8 +157,6 @@ def _transcript_and_gene(attrs: str) -> tuple[str, str] | None:
 
 def _parse_raw_gtf(gtf_path: str) -> dict[str, str]:
     """Parse a raw GTF file for transcript->gene mapping."""
-    import gzip
-
     pairs = []
 
     opener = gzip.open if gtf_path.endswith(".gz") else open

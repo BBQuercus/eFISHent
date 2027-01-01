@@ -3,6 +3,8 @@
 import logging
 import multiprocessing
 import os
+import shutil
+import tempfile
 
 import Bio.Seq
 import Bio.SeqIO
@@ -149,40 +151,32 @@ class AnalyzeProbeset(luigi.Task):
         from .alignment import AlignProbeCandidates
 
         task = AlignProbeCandidates()
-        task.fname_fasta = RunConfig().analyze_probeset
-        task.fname_sam = os.path.splitext(task.fname_fasta)[0] + "_analysis.sam"
         task.fname_genome = util.get_genome_name()
+        task.fname_target = self.input()["sequence"].path
         task.is_endogenous = SequenceConfig().is_endogenous
         task.hit_limit = HIT_LIMIT
-        if ProbeConfig().aligner == "bowtie2":
-            task.align_probes_bowtie2(threads=GeneralConfig().threads)
-        else:
-            task.align_probes(threads=GeneralConfig().threads)
+        # The aligners write beside their input, where the user can have files of that name
+        with tempfile.TemporaryDirectory() as folder:
+            task.fname_fasta = os.path.join(folder, "probes.fasta")
+            task.fname_sam = os.path.join(folder, "probes.sam")
+            shutil.copyfile(RunConfig().analyze_probeset, task.fname_fasta)
+            if ProbeConfig().aligner == "bowtie2":
+                task.align_probes_bowtie2(threads=GeneralConfig().threads)
+            else:
+                task.align_probes(threads=GeneralConfig().threads)
 
-        # Mapped records only, with the same minimum match as in the probe design
-        df_sam = task.parse_raw_pysam(pysam.view(task.fname_sam, "--exclude-flags", "4"))
-        is_full = df["name"].map(df_sam["qname"].value_counts()) >= HIT_LIMIT
-        df_sam = task._drop_partial_alignments(df_sam)
-        if task.no_alternative_loci:
-            df_sam = df_sam[~df_sam["rname"].str.contains("_alt")]
+            # Mapped records only, with the same minimum match as in the probe design
+            df_sam = task.parse_raw_pysam(pysam.view(task.fname_sam, "--exclude-flags", "4"))
+            is_full = df["name"].map(df_sam["qname"].value_counts()) >= HIT_LIMIT
+            df_sam = task._drop_partial_alignments(df_sam)
+            if task.no_alternative_loci:
+                df_sam = df_sam[~df_sam["rname"].str.contains("_alt")]
+            # A probe across an exon junction has no own site among the hits
+            own = set(df_sam.loc[task._own_sites(df_sam), "qname"])
         counts = df_sam.groupby("qname").size()
         df["off_targets"] = df["name"].map(counts).fillna(0).astype(int)
-        # A probe across an exon junction has no own site among the hits
-        task.fname_target = self.input()["sequence"].path
-        own = set(df_sam.loc[task._own_sites(df_sam), "qname"])
         df["off_targets"] -= df["name"].isin(own).astype(int)
         df["off_targets_lower_bound"] = is_full
-
-        # Clean up temp files
-        if os.path.isfile(task.fname_sam):
-            os.remove(task.fname_sam)
-        fastq = task.fname_fasta.rstrip("a") + "q"
-        if os.path.isfile(fastq):
-            os.remove(fastq)
-        # Bowtie2 creates a clean FASTA copy
-        bt2_fa = task.fname_fasta + ".bt2.fa"
-        if os.path.isfile(bt2_fa):
-            os.remove(bt2_fa)
 
         return df
 

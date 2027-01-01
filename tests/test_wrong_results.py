@@ -1,5 +1,6 @@
 """Small cases, each with one right answer, for the steps that choose, count and report probes."""
 
+import copy
 import random
 from unittest.mock import patch
 
@@ -19,7 +20,13 @@ from eFISHent.indexing import PrepareAnnotationFile
 from eFISHent.off_target_genes import aggregate_off_target_genes
 from eFISHent.off_target_report import OffTargetReportMixin
 from eFISHent.optimization import OptimizeProbeCoverage, is_binding
-from eFISHent.own_site import find_loci, find_own_sites, tile_target
+from eFISHent.own_site import (
+    Transcript,
+    find_loci,
+    find_own_sites,
+    find_own_transcript_hits,
+    tile_target,
+)
 from eFISHent.region_selection import RegionSelectionMixin
 from eFISHent.util import create_data_table
 
@@ -254,6 +261,47 @@ def test_probe_with_a_mismatch_keeps_its_own_site():
     assert find_own_sites(hits, {"a": probe, "b": antisense}, GENE, loci).all()
 
 
+def _tiles_in(genome: str, target: str) -> pd.DataFrame:
+    """Every place of every tile of target on the plus strand of genome."""
+    return _sam(*(
+        (name, at + 1, f"{len(tile)}M", 0)
+        for name, tile in tile_target(target).items()
+        for at in range(len(genome)) if genome.startswith(tile, at)
+    ))
+
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("inserted", [False, True])
+def test_coordinate_chooses_between_two_sites_close_together(first, inserted):
+    """Sites at 100 and 105: the tiles say 100, or both where the genome has 5 bases more."""
+    genome = GENE[:110] + "ACGTA" * inserted + GENE[110:]
+    hits = _sam(("p", 101, "21M", 0), ("p", 106, "21M", 0)).iloc[[first, 1 - first]].reset_index(drop=True)
+    own = find_own_sites(hits, {"p": GENE[100:121]}, GENE, find_loci(_tiles_in(genome, GENE), GENE))
+    assert hits.loc[own, "pos"].tolist() == ([] if inserted else [101])
+
+
+@pytest.mark.parametrize("doubt", [None, "named elsewhere", "two equal loci", "gap"])
+def test_transcript_of_another_name_needs_proof(doubt):
+    """READ has the bases of the gene at its own place and a copy of 100 of them after that."""
+    places = [5_000, 90_000] if doubt == "two equal loci" else [5_000]
+    tiles = _sam(*((name, place + int(name) + 1, "24M", 16)
+                   for name in tile_target(GENE) for place in places))
+    read = Transcript.from_exons("1", "+", [(5_001, 5_400), (7_001, 7_100)])
+    named = Transcript.from_exons("1", "+", [(60_001, 60_400)])
+    # The target reads like the probes, against the gene on the plus strand
+    target = str(Bio.Seq.Seq(GENE).reverse_complement())
+    loci = find_loci(tiles.assign(qname=[str(376 - int(name)) for name in tiles["qname"]]), target)
+    hits = pd.DataFrame(
+        [("p", "READ", 1, 21, 71, 51), ("p", "READ", 1, 21, 471, 451), ("p", "OTHER", 1, 21, 71, 51)],
+        columns=["qseqid", "sseqid", "qstart", "qend", "sstart", "send"],
+    ).assign(gapopen=int(doubt == "gap"))
+    own = find_own_transcript_hits(
+        hits, {"p": target[329:350]}, target, loci,
+        {"READ": read}, [named] if doubt == "named elsewhere" else [],
+    )
+    assert own.tolist() == [doubt is None, False, False]
+
+
 def test_order_of_the_annotation_does_not_choose_the_introns():
     """Two transcripts with two exons each, and each keeps the intron of the other."""
     a = [("A", 1, 100), ("A", 201, 500)]
@@ -296,6 +344,29 @@ def test_tm_rescue_counts_a_site_that_binds_better_than_the_own_one(tmp_path):
     task.max_off_targets, task.off_target_min_tm = 0, sum(melting) / 2
     with patch("eFISHent.off_target_genome.GeneralConfig") as config:
         config.return_value.reference_genome = str(genome)
+        assert task.filter_thermodynamic_off_targets(hits[:0], hits).empty
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_tm_rescue_counts_a_stable_site_beside_the_own_one(tmp_path, first):
+    """In a repeat of 5 bases the next site overlaps the own one and binds better."""
+    target = GENE[:100] + "GATCC" * 6 + GENE[130:]
+    probe = target[100:125]
+    genome = target[:102] + "A" + target[103:]
+    for name, seq in (("genome", genome), ("target", target), ("probes", probe)):
+        (tmp_path / f"{name}.fa").write_text(f">{'1' if name == 'genome' else 'p'}\n{seq}\n")
+    hits = pd.DataFrame({"qname": "p", "flag": "0", "rname": "1", "pos": ["101", "106"],
+                         "cigar": "25M", "seq": probe}).iloc[[first, 1 - first]].reset_index(drop=True)
+    na, formamide = ProbeConfig().na_concentration, ProbeConfig().formamide_concentration
+    melting = [compute_off_target_tm(probe, genome[i : i + 25], na, formamide) for i in (100, 105)]
+    assert melting[0] < melting[1]
+    task = copy.copy(AlignProbeCandidates())
+    task.fname_target, task.fname_fasta = str(tmp_path / "target.fa"), str(tmp_path / "probes.fa")
+    task.is_endogenous, task._all_hits = True, None
+    task._loci = find_loci(_tiles_in(genome, target), target)
+    task.max_off_targets, task.off_target_min_tm = 0, sum(melting) / 2
+    with patch("eFISHent.off_target_genome.GeneralConfig") as config:
+        config.return_value.reference_genome = str(tmp_path / "genome.fa")
         assert task.filter_thermodynamic_off_targets(hits[:0], hits).empty
 
 

@@ -423,6 +423,65 @@ def test_identical_transcript_of_another_gene_counts(world, annotation):
     assert [site for site in found if site[1] <= shared] == []
 
 
+def test_look_alike_of_a_target_without_annotation_counts(world):
+    """The annotation lacks PLUSG, so the annotated COPYG must not take its place."""
+    mrna = splice(world.plus)
+    shared = 360
+    world.plant(mrna[:shared])
+    annotation = world.path / "copy.gtf"
+    annotation.write_text(_copy_gene(shared))
+    transcripts = {"TX_PLUSG": mrna, "TX_COPYG": mrna[:shared], "TX_MINUSG": splice(world.minus)}
+    found = sites(mrna, world.design(
+        "PLUSG", mrna,
+        "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
+        "--reference-annotation", annotation,
+    ))
+    assert found
+    assert [site for site in found if site[1] <= shared] == []
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
+def test_one_shared_base_does_not_excuse_a_copy(world, strand):
+    """The last base of PLUSG is in an exon of OTHERG, which has a copy in its next exon."""
+    mrna = splice(world.plus)
+    shared, copy_start = 360, 10_000
+    copy = mrna[:shared] if strand == "+" else revcomp(mrna[:shared])
+    chrom = world.chroms["chrA"]
+    world.chroms["chrA"] = chrom = chrom[:copy_start] + copy + chrom[copy_start + shared :]
+    exons = [(PLUS_START + GENE_LENGTH - 1, PLUS_START + 850), (copy_start, copy_start + shared)]
+    other = "".join(chrom[start:end] for start, end in exons)
+    lines = [
+        f"chrA\ttest\texon\t{start + 1}\t{end}\t.\t{strand}\t.\t"
+        'gene_id "ID_OTHERG00001"; gene_name "OTHERG"; transcript_id "TX_OTHERG";\n'
+        for start, end in exons
+    ]
+    transcripts = {
+        "TX_PLUSG": mrna,
+        "TX_OTHERG": other if strand == "+" else revcomp(other),
+        "TX_MINUSG": splice(world.minus),
+    }
+    found = sites(mrna, world.design(
+        "PLUSG", mrna,
+        "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
+        "--reference-annotation", world.gtf("".join(lines)),
+    ))
+    assert found
+    assert [site for site in found if site[1] <= shared] == []
+
+
+@pytest.mark.parametrize("gene", ["plus", "minus"])
+def test_annotation_shows_the_place_of_a_target_with_a_free_name(world, gene):
+    """No transcript has the name of the target, but one lies where the genome has it."""
+    mrna = splice(getattr(world, gene))
+    transcripts = {"TX_PLUSG": splice(world.plus), "TX_MINUSG": splice(world.minus)}
+    probes = world.design(
+        "construct", mrna,
+        "--reference-transcriptome", world.fasta("transcripts.fa", transcripts),
+        "--reference-annotation", world.gtf(),
+    )
+    assert len(probes) >= 5
+
+
 def test_transcript_at_the_same_place_is_the_target(world):
     """READG reads through PLUSG: the same RNA under another name is no off-target."""
     mrna = splice(world.plus)
@@ -470,6 +529,44 @@ def test_genome_check_counts_sites_that_lie_close_together(tmp_path, monkeypatch
     probes = tmp_path / "probes.fa"
     probes.write_text(f">1\n{site}\n")
     assert CleanUpOutput._count_genomic_hits(str(probes), str(database)) == {"1": 4}
+
+
+@pytest.mark.parametrize("starts", [(998, 1_003), tuple(range(990, 1_026, 5))])
+def test_genome_check_counts_every_start_in_a_repeat(tmp_path, monkeypatch, starts):
+    """Perfect sites 5 bases apart are as many places for the probe to bind."""
+    monkeypatch.setenv("PATH", _PATH)
+    rng = random.Random(4)
+    unit, length = "GATCC", 25
+    repeat = unit * ((starts[-1] - starts[0] + length) // len(unit))
+    genome = random_dna(rng, starts[0] - 1) + "A" + repeat + "AA" + random_dna(rng, 1_000)
+    database, probes = tmp_path / "genome.fa", tmp_path / "probes.fa"
+    database.write_text(f">1\n{genome}\n")
+    probes.write_text(f">1\n{repeat[:length]}\n")
+    subprocess.check_call(
+        ["makeblastdb", "-in", database, "-dbtype", "nucl", "-out", database],
+        stdout=subprocess.DEVNULL,
+    )
+    assert [i for i in range(len(genome)) if genome.startswith(repeat[:length], i)] == list(starts)
+    assert CleanUpOutput._count_genomic_hits(str(probes), str(database))["1"] >= len(starts)
+
+
+@pytest.mark.parametrize("aligner", ["bowtie2", "bowtie"])
+def test_analysis_leaves_the_folder_of_the_probes_alone(world, aligner):
+    """A file of the user with the name of a scratch file stays, and no scratch file does."""
+    if aligner == "bowtie" and not shutil.which("bowtie", path=_PATH):
+        pytest.skip("needs bowtie")
+    folder = world.path / "mine"
+    folder.mkdir()
+    probes = folder / "probes.fasta"
+    probes.write_text(f">exon\n{revcomp(world.plus[40:62])}\n")
+    for name in ("probes.fastq", "probes_analysis.sam", "probes.fasta.bt2.fa"):
+        (folder / name).write_text("mine")
+    before = {path: path.read_text() for path in folder.iterdir()}
+    world.run(
+        "--sequence-file", world.fasta("PLUSG.fasta", {"PLUSG": splice(world.plus)}),
+        "--analyze-probeset", probes, "--aligner", aligner, "--output-dir", world.path / "out",
+    )
+    assert {path: path.read_text() for path in folder.iterdir()} == before
 
 
 def test_report_claims_no_check_that_did_not_run(world):

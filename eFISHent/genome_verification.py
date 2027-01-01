@@ -10,7 +10,6 @@ import pandas as pd
 
 from .config import GeneralConfig, ProbeConfig, SequenceConfig
 from .console import warn
-from .own_site import TOLERANCE
 
 
 class GenomeVerificationMixin:
@@ -158,11 +157,10 @@ class GenomeVerificationMixin:
         if ProbeConfig().no_alternative_loci:
             sig = sig[~sig["sseqid"].str.contains("_alt")]
 
-        # Count the sites per probe: where its first base lies, on each strand. BLAST can
-        # report one site twice, a few bases apart
+        # Count the sites per probe: each place where its first base lies, on each strand.
+        # Alignments of different length at one place are one site
         is_reverse = sig["sstart"] > sig["send"]
         to_first_base = (sig["qstart"] - 1).where(is_reverse, 1 - sig["qstart"])
         sites = sig.assign(is_reverse=is_reverse, first_base=sig["sstart"] + to_first_base)
-        sites = sites.sort_values(["qseqid", "sseqid", "is_reverse", "first_base"])
-        distance = sites.groupby(["qseqid", "sseqid", "is_reverse"])["first_base"].diff()
-        return sites[~(distance <= TOLERANCE)].groupby("qseqid").size().to_dict()
+        sites = sites.drop_duplicates(["qseqid", "sseqid", "is_reverse", "first_base"])
+        return sites.groupby("qseqid").size().to_dict()

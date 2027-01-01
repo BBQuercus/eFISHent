@@ -25,6 +25,8 @@ import pandas as pd
 from . import util
 from .config import GeneralConfig, ProbeConfig
 from .off_target_genes import add_annotated_names, name_pattern, strip_version
+from .own_site import find_own_transcript_hits
+from .prepare_sequence import PrepareSequence
 
 # Sensitivity settings shared by the filter and the final-probe report.
 # With fewer reported targets, short perfect matches (e.g. 16 nt, e~1) outrank
@@ -314,6 +316,7 @@ class TranscriptomeFiltering(luigi.Task):
         return {
             "probes": SecondaryStructureFiltering(),
             "blastdb": BuildTranscriptomeBlastDB(),
+            "target": PrepareSequence(),
         }
 
     def output(self):
@@ -349,10 +352,11 @@ class TranscriptomeFiltering(luigi.Task):
         blast_out = os.path.splitext(probe_fasta)[0] + "_blast.tsv"
         self._run_blast(probe_fasta, sequences, blast_out, config)
         df_blast = _read_blast_hits(blast_out)
-        df_hits = self._counted_hits(df_blast, config)
-        is_self_hit, tx_map = self._build_self_hit_matcher(df_blast, len(sequences))
-
+        is_self_hit, tx_map = self._build_self_hit_matcher()
         probe_seqs = {seq.id: str(seq.seq) for seq in sequences}
+        df_blast = self._settle_look_alikes(df_blast, is_self_hit, probe_seqs)
+        df_hits = self._counted_hits(df_blast, config)
+
         df_ot = _off_target_hits(df_blast, is_self_hit, probe_seqs, config)
         self._write_burden(df_ot, sequences, tx_map)
         df_hits = self._apply_tm_gate(df_hits, df_ot, config.off_target_min_tm)
@@ -468,7 +472,7 @@ class TranscriptomeFiltering(luigi.Task):
             & (df_blast["pident"] >= config.blast_identity_threshold)
         ]
 
-    def _build_self_hit_matcher(self, df_blast, n_probes):
+    def _build_self_hit_matcher(self):
         """Build the self-hit predicate and the transcript-to-gene mapping.
 
         Strategy 1: gene name in subject ID (works for gffread-style headers).
@@ -498,20 +502,41 @@ class TranscriptomeFiltering(luigi.Task):
         is_self_hit = SelfHitMatcher(
             [name_pattern(name) for name in names], self_transcript_ids
         )
-        look_alikes = _look_alike_transcripts(df_blast, n_probes, is_self_hit)
-        if look_alikes:
-            has_own = any(is_self_hit(str(name)) for name in df_blast["sseqid"].unique())
-            own = self._look_alikes_of_target(look_alikes, self_transcript_ids, has_own)
-            is_self_hit.transcript_ids |= {name.lower() for name in own}
         return is_self_hit, tx_map
 
-    def _look_alikes_of_target(
-        self, look_alikes: list[str], target_ids: set[str], has_own: bool
-    ) -> set[str]:
-        """Choose the look-alikes that are the target, by their place in the annotation.
+    def _own_look_alike_hits(
+        self, df_blast, look_alikes: list[str], target_ids: set[str], probe_seqs: dict[str, str]
+    ) -> pd.Series:
+        """Mark the look-alike hits that lie at the probe's own place in the genome.
 
-        Without annotation they are taken as the target only if no transcript has its
-        name (has_own), else there would be no probes. Every guess is told to the user.
+        A hit that the genome and the annotation do not settle is not marked.
+        """
+        from .alignment import AlignProbeCandidates
+        from .gene_annotation import read_transcripts
+
+        target = str(Bio.SeqIO.read(self.input()["target"].path, "fasta").seq)
+        aligner = AlignProbeCandidates()
+        aligner.fname_genome = util.get_genome_name()
+        places = read_transcripts(
+            [*look_alikes, *target_ids], GeneralConfig().reference_annotation
+        )
+        return find_own_transcript_hits(
+            df_blast[df_blast["sseqid"].isin(look_alikes)],
+            probe_seqs,
+            target,
+            aligner.target_loci(target),
+            transcripts={name: places[name] for name in look_alikes if name in places},
+            named=[places[name] for name in target_ids if name in places],
+        ).reindex(df_blast.index, fill_value=False)
+
+    def _settle_look_alikes(
+        self, df_blast, is_self_hit: SelfHitMatcher, probe_seqs: dict[str, str]
+    ) -> pd.DataFrame:
+        """Remove the hits of other transcripts that are shown to be the target's own RNA.
+
+        Without annotation, the look-alikes are taken as the target only if no
+        transcript has its name, else there would be no probes. Every guess is told to
+        the user.
         """
         from .config import SequenceConfig
         from .console import warn
@@ -519,29 +544,34 @@ class TranscriptomeFiltering(luigi.Task):
         def names(transcripts):
             return ", ".join(transcripts[:5]) + (", ..." if len(transcripts) > 5 else "")
 
-        annotation = GeneralConfig().reference_annotation
-        own: set[str] = set()
-        if SequenceConfig().is_endogenous and annotation:
-            from .gene_annotation import transcripts_at_locus
-
-            own = transcripts_at_locus(look_alikes, target_ids, annotation)
-        elif SequenceConfig().is_endogenous and not has_own:
+        look_alikes = _look_alike_transcripts(df_blast, len(probe_seqs), is_self_hit)
+        if not look_alikes:
+            return df_blast
+        if SequenceConfig().is_endogenous and GeneralConfig().reference_annotation:
+            is_own = self._own_look_alike_hits(
+                df_blast, look_alikes, is_self_hit.transcript_ids, probe_seqs
+            )
+            df_blast = df_blast[~is_own]
+            look_alikes = _look_alike_transcripts(df_blast, len(probe_seqs), is_self_hit)
+        elif SequenceConfig().is_endogenous and not any(
+            is_self_hit(str(name)) for name in df_blast["sseqid"].unique()
+        ):
             warn(
                 self.logger,
                 f"No transcript has the name of the target, so those that match most probes "
                 f"are taken as the target: {names(look_alikes)}. If one is another gene, its "
                 "off-targets are not counted. --reference-annotation or --gene-name settles it.",
             )
-            return set(look_alikes)
-        others = [name for name in look_alikes if name not in own]
-        if others:
+            is_self_hit.transcript_ids |= {name.lower() for name in look_alikes}
+            return df_blast
+        if look_alikes:
             warn(
                 self.logger,
                 f"These transcripts match at least half of the probes, but nothing shows that "
-                f"they are the target, so they count as off-targets: {names(others)}. "
+                f"they are the target, so they count as off-targets: {names(look_alikes)}. "
                 "If they are the target, give their gene with --gene-name.",
             )
-        return own
+        return df_blast
 
     def _gtf_self_transcripts(self, search_names, gene_name_clean):
         """Map transcripts to genes with the GTF and find the target's transcripts.

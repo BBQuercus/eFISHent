@@ -10,5 +10,6 @@ include *.md
 include eFISHent/Fold_osx
 include eFISHent/Fold_linux
 include license.txt
+include CITATION.cff
 include environment.yml
 include requirements.txt

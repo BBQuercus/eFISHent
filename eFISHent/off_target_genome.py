@@ -183,20 +183,11 @@ class GenomeOffTargetFilterMixin:
         df = self.parse_raw_pysam("\n".join(r for r in records if "\tNM:i:0" in r))
         return df[df["cigar"] == df["qname"].map(lambda name: f"{len(sequences[name])}M")]
 
-    def _own_sites(self, df_sam: pd.DataFrame) -> pd.Series:
-        """Mark the hits that are the probe's own place in the genome.
+    def target_loci(self, target: str) -> list[Locus]:
+        """Find the places of the target in the genome, the best one first.
 
-        df_sam can be a part of _all_hits: a probe whose own place is not in it
-        has none there, so that all of its hits count as off-targets. The same holds
-        for a target that the genome does not have, which the user is told.
-        Without the target sequence (fname_target) the first hit of every
-        endogenous probe counts as such.
+        Empty if the genome does not have the target, which the user is told.
         """
-        if not self.is_endogenous or df_sam.empty:
-            return pd.Series(False, index=df_sam.index)
-        if not self.fname_target:
-            return ~df_sam["qname"].duplicated()
-        target = str(Bio.SeqIO.read(self.fname_target, "fasta").seq)
         if self._loci is None:
             df_tiles = self._perfect_hits(tile_target(target))
             if self.no_alternative_loci:
@@ -210,9 +201,26 @@ class GenomeOffTargetFilterMixin:
                     "so every genome hit of a probe counts as an off-target. "
                     "For a foreign gene, use --is-endogenous False.",
                 )
+        return self._loci
+
+    def _own_sites(self, df_sam: pd.DataFrame) -> pd.Series:
+        """Mark the hits that are the probe's own place in the genome.
+
+        df_sam can be a part of _all_hits: a probe whose own place is not in it
+        has none there, so that all of its hits count as off-targets. The same holds
+        for a target that the genome does not have.
+        Without the target sequence (fname_target) the first hit of every
+        endogenous probe counts as such.
+        """
+        if not self.is_endogenous or df_sam.empty:
+            return pd.Series(False, index=df_sam.index)
+        if not self.fname_target:
+            return ~df_sam["qname"].duplicated()
+        target = str(Bio.SeqIO.read(self.fname_target, "fasta").seq)
+        loci = self.target_loci(target)
         probes = {seq.id: str(seq.seq) for seq in Bio.SeqIO.parse(self.fname_fasta, "fasta")}
         hits = df_sam if self._all_hits is None else self._all_hits
-        own = hits[find_own_sites(hits, probes, target, self._loci)]
+        own = hits[find_own_sites(hits, probes, target, loci)]
         place = ["qname", "rname", "pos", "flag"]
         is_own = pd.MultiIndex.from_frame(df_sam[place]).isin(pd.MultiIndex.from_frame(own[place]))
         return pd.Series(is_own, index=df_sam.index)
