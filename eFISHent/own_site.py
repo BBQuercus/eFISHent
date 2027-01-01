@@ -5,7 +5,7 @@ off-target: a lost probe costs less than an off-target that nobody sees.
 """
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -21,7 +21,6 @@ MAX_TILE_HITS = 20  # tiles in repeats do not help to find the gene
 MIN_INTRON = 20
 MAX_INTRON = 1_500_000
 MIN_PIECE = 100  # bases of the target that a locus must have; less can be chance
-MIN_SAME = 0.75  # part of the bases that makes a second place as good as the own one
 MAX_DELETION = 5  # bases that the target may have more than the genome in one place
 
 
@@ -42,6 +41,38 @@ class Anchor:
     def shift(self) -> int:
         """The same for all anchors of one exon, up to an insertion or deletion."""
         return self.position - self.in_target
+
+
+@dataclass(frozen=True)
+class Hit:
+    """An alignment of a probe: where its first base lies, and the base after its last one.
+
+    Bases that the aligner clipped count as if they lay beside the aligned ones. With an
+    insertion or deletion, the two ends have different shifts.
+    """
+
+    first: Anchor
+    end: Anchor
+    matched: int  # bases aligned with a base of the genome
+    is_ungapped: bool  # all bases of the probe in one piece
+
+    @classmethod
+    def from_sam(cls, row, in_target: int, length: int, same_strand: bool = True) -> "Hit":
+        """in_target is the place of the probe in the target, same_strand if both read alike."""
+        cigar = [(int(n), op) for n, op in re.findall(r"(\d+)([MIDNSHP=X])", row.cigar)]
+        inner = [i for i, (_, op) in enumerate(cigar) if op not in "SH"]
+        begin = int(row.pos) - 1
+        end = begin + sum(n for n, op in cigar if op in "MDN=X")
+        begin -= sum(n for n, _ in cigar[: inner[0]])
+        end += sum(n for n, _ in cigar[inner[-1] + 1 :])
+        is_reverse = bool(int(row.flag) & constants.SAM_FLAG_REVERSE) == same_strand
+        first, after = (-end, -begin) if is_reverse else (begin, end)
+        return cls(
+            Anchor(row.rname, is_reverse, in_target, first),
+            Anchor(row.rname, is_reverse, in_target + length, after),
+            matched=sum(n for n, op in cigar if op in "M=X"),
+            is_ungapped=all(op in "M=X" for _, op in cigar),
+        )
 
 
 @dataclass(frozen=True)
@@ -76,43 +107,22 @@ class Locus:
         after = next((t for t in tiles if t.in_target + TILE_LENGTH >= end), tiles[-1])
         return before, after
 
-    def fits(self, hit: Anchor, length: int) -> bool:
-        """Check if hit lies exactly in line with a neighbouring tile.
+    def fits(self, hit: Hit) -> bool:
+        """Check if both ends of hit lie exactly in line with a neighbouring tile.
 
         A hit a few bases beside that line is another site, as in a short repeat.
         """
-        first = self.tiles[0]
-        return (hit.chrom, hit.is_reverse) == (first.chrom, first.is_reverse) and any(
-            hit.shift == tile.shift for tile in self.around(hit.in_target, length)
-        )
-
-    def places_of(self, piece: str, start: int, fetch: Callable[[str, int, int], str]) -> int:
-        """Count the places in line with any tile where the genome reads like piece.
-
-        start is the place of piece in the target. A piece across an intron has none.
-        """
-        first, count = self.tiles[0], 0
-        for shift in {tile.shift for tile in self.tiles}:
-            begin = start + shift if not first.is_reverse else -(start + shift + len(piece))
-            if begin < 0:
-                continue
-            found = fetch(first.chrom, begin, begin + len(piece)).upper()
-            if first.is_reverse:
-                found = Bio.Seq.reverse_complement(found)
-            count += sum(a == b for a, b in zip(piece, found)) >= MIN_SAME * len(piece)
-        return count
+        first, start = self.tiles[0], hit.first.in_target
+        before, after = self.around(start, hit.end.in_target - start)
+        pairs = ((before, before), (before, after), (after, after))
+        in_line = {(a.shift, b.shift) for a, b in pairs}
+        return (hit.first.chrom, hit.first.is_reverse) == (first.chrom, first.is_reverse) and (
+            hit.first.shift, hit.end.shift
+        ) in in_line
 
     def has_intron_at(self, start: int, length: int) -> bool:
         before, after = self.around(start, length)
         return after.shift - before.shift >= MIN_INTRON
-
-
-def _anchor(hit, in_target: int, length: int, same_strand: bool = True) -> Anchor:
-    """Anchor of a SAM record; its position counts from the first base of the probe."""
-    clipped = re.match(r"(\d+)S", hit.cigar)
-    begin = int(hit.pos) - 1 - (int(clipped.group(1)) if clipped else 0)
-    is_reverse = bool(int(hit.flag) & constants.SAM_FLAG_REVERSE) == same_strand
-    return Anchor(hit.rname, is_reverse, in_target, -(begin + length) if is_reverse else begin)
 
 
 def tile_step(target: str) -> int:
@@ -160,7 +170,7 @@ def find_loci(df_tiles: pd.DataFrame, target: str) -> list[Locus]:
     hits = df_tiles.groupby("qname")["pos"].transform("size")
     groups: dict[tuple[str, bool], set[Anchor]] = {}
     for hit in df_tiles[hits <= MAX_TILE_HITS].itertuples():
-        anchor = _anchor(hit, int(hit.qname), min(TILE_LENGTH, len(target)))
+        anchor = Hit.from_sam(hit, int(hit.qname), min(TILE_LENGTH, len(target))).first
         groups.setdefault((anchor.chrom, anchor.is_reverse), set()).add(anchor)
 
     loci = []
@@ -218,7 +228,7 @@ def _position_in_target(probe: str, target: str) -> tuple[int, bool] | None:
 
 
 def _own_locus(
-    start: int, length: int, loci: list[Locus], hits: Iterable[Anchor] = ()
+    start: int, length: int, loci: list[Locus], hits: Iterable[Hit] = ()
 ) -> Locus | None:
     """The best locus that covers the probe, None if the target can come from another one.
 
@@ -229,7 +239,7 @@ def _own_locus(
         return None
     best = near[0]
     for other in near[1:]:
-        if any(other.fits(hit, length) for hit in hits):
+        if any(other.fits(hit) for hit in hits):
             continue
         # Two equal loci, or a gene with an intron at this place and best is its processed copy
         is_equal = len(other.explained) == len(best.explained)
@@ -243,12 +253,15 @@ def _own_locus(
     return best
 
 
-def _own_hit(hits: dict[int, Anchor], start: int, length: int, loci: list[Locus]) -> int | None:
+def _own_hit(hits: dict[int, Hit], start: int, length: int, loci: list[Locus]) -> int | None:
     """Key of the hit at the probe's own place, None if there is none or a doubt."""
     locus = _own_locus(start, length, loci, hits.values())
-    own = {hit.position: key for key, hit in hits.items() if locus and locus.fits(hit, length)}
+    own = [key for key, hit in hits.items() if locus and locus.fits(hit)]
     # Two places fit where the genome has a few bases more or less than the target
-    return next(iter(own.values())) if len(own) == 1 else None
+    if len({(hits[key].first, hits[key].end) for key in own}) != 1:
+        return None
+    # The aligner can list one place twice, also with fewer of its bases
+    return max(own, key=lambda key: (hits[key].is_ungapped, hits[key].matched))
 
 
 def find_own_sites(
@@ -267,10 +280,10 @@ def find_own_sites(
             continue
         start, same_strand = place
         length = len(probes[name])
-        anchors = {
-            hit.Index: _anchor(hit, start, length, same_strand) for hit in hits.itertuples()
+        placed = {
+            hit.Index: Hit.from_sam(hit, start, length, same_strand) for hit in hits.itertuples()
         }
-        own = _own_hit(anchors, start, length, loci)
+        own = _own_hit(placed, start, length, loci)
         if own is not None:
             is_own[own] = True
     return is_own
@@ -278,28 +291,71 @@ def find_own_sites(
 
 @dataclass(frozen=True)
 class Transcript:
-    """Places of a transcript's bases in the genome, in its 5' to 3' order.
+    """The exon path of a transcript: the places of its bases in the genome.
 
-    is_reverse and positions are those of an Anchor for a sequence that reads like
-    the probes, so against the transcript.
+    is_reverse and path are those of an Anchor for a sequence that reads like the
+    probes, so path begins at the 3' end of the transcript and its numbers grow.
     """
 
     chrom: str
     is_reverse: bool
-    positions: np.ndarray
+    path: np.ndarray
 
     @classmethod
     def from_exons(cls, chrom: str, strand: str, exons: list[tuple[int, int]]) -> "Transcript":
         """exons are start and end as in a GTF: from 1, both included; strand is + or -."""
         bases = np.concatenate([np.arange(start - 1, end) for start, end in sorted(exons)])
-        return cls(chrom, strand == "+", -(bases + 1) if strand == "+" else bases[::-1])
+        return cls(chrom, strand == "+", -(bases + 1)[::-1] if strand == "+" else bases)
 
-    def lies_at(self, locus: Locus) -> bool:
-        """Check if the transcript has bases of the target at this locus."""
-        first = locus.tiles[0]
-        return (self.chrom, self.is_reverse) == (first.chrom, first.is_reverse) and bool(
-            np.isin([tile.position for tile in locus.tiles], self.positions).any()
+    def has(self, tiles: Iterable[Anchor], offset: int) -> bool:
+        """Check if each tile has an end on the path where the target has it at this offset."""
+        return all(
+            any(
+                np.array_equal(self.path_at(offset + tile.in_target + i, 1), [tile.position + i])
+                for i in (0, TILE_LENGTH - 1)
+            )
+            for tile in tiles
         )
+
+    def path_at(self, start: int, length: int) -> np.ndarray:
+        """Places of some bases in a row, empty if they are not all on the path."""
+        inside = 0 <= start and start + length <= len(self.path)
+        return self.path[start : start + length] if inside else self.path[:0]
+
+    def offset_of(self, locus: Locus) -> int | None:
+        """Where on the path the target begins (negative if the target is longer).
+
+        None if the tiles on the path are not all in one line with it. Then the target
+        has another exon path: an exon more or less, a retained intron, an insert.
+        """
+        first = locus.tiles[0]
+        if (self.chrom, self.is_reverse) != (first.chrom, first.is_reverse):
+            return None
+        # An end of a tile can lie in an intron that has the same few bases as the next exon
+        ends = np.array([
+            (tile.in_target + i, tile.position + i)
+            for tile in locus.tiles for i in (0, TILE_LENGTH - 1)
+        ])
+        index = np.searchsorted(self.path, ends[:, 1]).clip(max=len(self.path) - 1)
+        offsets = np.unique((index - ends[:, 0])[self.path[index] == ends[:, 1]])
+        return int(offsets[0]) if len(offsets) == 1 else None
+
+
+def _target_paths(
+    locus: Locus, transcripts: Iterable[Transcript | None], named: list[Transcript | None]
+) -> list[tuple[Transcript, int]]:
+    """Annotated transcripts with the exon path of the target here, and the target's offset.
+
+    Those are transcripts with the name of the target. Without any, one of the others
+    shows the path only if it has every tile of the target.
+    """
+    return [
+        (path, offset)
+        for path in named or transcripts
+        if path is not None
+        and (offset := path.offset_of(locus)) is not None
+        and (named or path.has(locus.tiles, offset))
+    ]
 
 
 def find_own_transcript_hits(
@@ -309,16 +365,13 @@ def find_own_transcript_hits(
     loci: list[Locus],
     transcripts: dict[str, Transcript | None],
     named: list[Transcript | None],
-    fetch: Callable[[str, int, int], str],
 ) -> pd.Series:
     """Mark the BLAST hits that are the target's own RNA under another name.
 
-    That is a hit whose bases all lie at the probe's own place in the genome, on the
-    same strand, if the gene has no second place for them (a tandem duplication).
-    transcripts are keyed by sseqid; a hit of any other one, or of None (place not
-    clear), is not marked. named are the annotated transcripts with the name of the
-    target: if there are some, one of them must lie at that place too. fetch returns
-    a piece of a chromosome from its start and end, half-open and from 0.
+    That is a hit whose bases all lie where the exon path of the target has them,
+    junctions included. transcripts are keyed by sseqid; a hit of any other one, or of
+    None (place not clear), is not marked. named are the annotated transcripts with the
+    name of the target. If no annotated transcript shows the exon path, no hit is marked.
     """
     target = target.upper()
     is_own = pd.Series(False, index=df_blast.index)
@@ -326,21 +379,24 @@ def find_own_transcript_hits(
         name: _position_in_target(probes[name].upper(), target)
         for name in df_blast["qseqid"].unique()
     }
-    trusted = {id(locus) for locus in loci if not named or any(t and t.lies_at(locus) for t in named)}
+    paths = {id(locus): _target_paths(locus, transcripts.values(), named) for locus in loci}
     for hit in df_blast.itertuples():
         transcript, place = transcripts.get(hit.sseqid), places[hit.qseqid]
         if transcript is None or place is None or not place[1] or hit.gapopen:
             continue
         start, length = place[0], len(probes[hit.qseqid])
         locus = _own_locus(start, length, loci)
-        if locus is None or id(locus) not in trusted or hit.sstart > len(transcript.positions):
+        if locus is None:
             continue
-        first = locus.tiles[0]
-        if (transcript.chrom, transcript.is_reverse) != (first.chrom, first.is_reverse):
-            continue
-        in_genome = transcript.positions[hit.send - 1 : hit.sstart][::-1]
-        shifts = in_genome - np.arange(start + hit.qstart - 1, start + hit.qend)
-        if {tile.shift for tile in locus.around(start, length)}.issuperset(shifts):
-            piece = probes[hit.qseqid][hit.qstart - 1 : hit.qend].upper()
-            is_own[hit.Index] = locus.places_of(piece, start + hit.qstart - 1, fetch) <= 1
+        around = locus.around(start, length)
+        here = [(path, offset) for path, offset in paths[id(locus)] if path.has(around, offset)]
+        # The hit runs against the transcript, from base sstart down to send
+        in_genome = transcript.path_at(len(transcript.path) - hit.sstart, hit.sstart - hit.send + 1)
+        matched = start + hit.qstart - 1, hit.qend - hit.qstart + 1
+        is_own[hit.Index] = len(here) > 0 and all(
+            (path.chrom, path.is_reverse) == (transcript.chrom, transcript.is_reverse)
+            and len(in_genome) > 0
+            and np.array_equal(path.path_at(offset + matched[0], matched[1]), in_genome)
+            for path, offset in here
+        )
     return is_own

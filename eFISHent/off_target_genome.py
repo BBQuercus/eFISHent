@@ -142,8 +142,11 @@ class GenomeOffTargetFilterMixin:
     ) -> bool:
         """Check if an off-target hit is stable enough to count (Tm >= off_target_min_tm).
 
-        Hits whose genomic target sequence cannot be fetched count as significant.
+        Hits whose genomic target sequence cannot be fetched count as significant, and so
+        do hits with an insertion or deletion, for which there is no Tm.
         """
+        if re.search("[ID]", hit["cigar"]):
+            return True
         # SAM gives position and sequence in reference direction, and the position of
         # the first aligned base: step back over clipped bases to compare full length
         clipped = re.match(r"(\d+)S", hit["cigar"])

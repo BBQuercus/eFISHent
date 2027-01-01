@@ -292,7 +292,11 @@ def test_coordinate_chooses_between_two_sites_close_together(first, inserted):
 
 
 def _own_transcript_hits(genome, exons, target, probe, places, named=()):
-    """Hits of a probe of 21 bases on READ, a transcript on the plus strand of genome."""
+    """Which hits of a probe are the target's own RNA; READ lies on the plus strand of genome.
+
+    places are the transcript, the first base from 0, if there is a gap, and how many of
+    the probe's bases match if it is not all 21 (those on the 5' side of the transcript).
+    """
     target, probe = revcomp(target), revcomp(probe)
     step = {name: revcomp(tile) for name, tile in tile_target(target).items()}
     loci = find_loci(_sam(*(
@@ -300,12 +304,13 @@ def _own_transcript_hits(genome, exons, target, probe, places, named=()):
         for at in range(len(genome)) if genome.startswith(tile, at)
     )), target)
     hits = pd.DataFrame(
-        [("p", name, 1, 21, at + 21, at + 1, gaps) for name, at, gaps in places],
+        [("p", name, 22 - sum(part or [21]), 21, at + sum(part or [21]), at + 1, gaps)
+         for name, at, gaps, *part in places],
         columns=["qseqid", "sseqid", "qstart", "qend", "sstart", "send", "gapopen"],
     )
     return find_own_transcript_hits(
         hits, {"p": probe}, target, loci, {"READ": Transcript.from_exons("1", "+", exons)},
-        list(named), lambda chrom, start, end: genome[start:end],
+        list(named),
     ).tolist()
 
 
@@ -348,6 +353,33 @@ def test_junction_probe_keeps_its_transcript():
     assert _own_transcript_hits(genome, exons, GENE, GENE[190:211], [("READ", 190, 0)]) == [True]
 
 
+@pytest.mark.parametrize("has_name", [True, False])
+def test_retained_intron_is_not_the_exon_path(has_name):
+    """The intron begins like the next exon, so READ has all 21 bases, but 11 in the intron."""
+    genome = SPACER + GENE[:211] + SPACER + GENE[200:] + SPACER
+    spliced = Transcript.from_exons("1", "+", [(1_001, 1_200), (2_212, 2_411)])
+    places = [("READ", 190, 0), ("READ", 179, 0)]
+    own = _own_transcript_hits(
+        genome, [(1_001, 2_411)], GENE, GENE[190:211], places[:1], [spliced] * has_name)
+    assert own == [False]
+    # A probe that ends before the intron is at its own place, if the exon path is known
+    own = _own_transcript_hits(
+        genome, [(1_001, 2_411)], GENE, GENE[179:200], places[1:], [spliced] * has_name)
+    assert own == [has_name]
+
+
+def test_partial_hit_on_the_exon_path_is_own():
+    """18 bases on the first exon; the intron ends with 14 of these 18 bases."""
+    similar = list(GENE[182:200])
+    for i in (3, 7, 11, 15):
+        similar[i] = "A" if similar[i] != "A" else "C"
+    genome = SPACER + GENE[:200] + SPACER + "".join(similar) + GENE[200:] + SPACER
+    spliced = Transcript.from_exons("1", "+", [(1_001, 1_200), (2_219, 2_418)])
+    hits = [("READ", 182, 0, 18), ("READ", 183, 0, 18)]
+    exons = [(1_001, 1_400)]
+    assert _own_transcript_hits(genome, exons, GENE, GENE[182:203], hits, [spliced]) == [True, False]
+
+
 @pytest.mark.parametrize("strand, is_known", [("+", True), ("-", True), (".", False), ("?", False)])
 def test_transcript_without_a_strand_is_not_resolved(tmp_path, strand, is_known):
     gtf = tmp_path / "a.gtf"
@@ -380,6 +412,18 @@ def test_tm_of_an_off_target_uses_the_aligned_bases(tmp_path, clip, reverse):
     hit = pd.Series({"flag": 16 if reverse else 0, "rname": "1", "pos": 101 + clip,
                      "cigar": f"{clip}S{25 - clip}M" if clip else "25M", "seq": probe})
     task = AlignProbeCandidates()
+    task.off_target_min_tm = 40
+    assert task._is_significant_off_target(pysam.FastaFile(str(genome)), hit, 390, 10)
+
+
+@pytest.mark.parametrize("cigar", ["10M1D15M", "10M1I14M"])
+def test_off_target_with_a_bulge_counts_in_the_tm_filter(tmp_path, cigar):
+    """24 or 25 paired bases with one extra base in a strand are a stable duplex."""
+    genome = tmp_path / "genome.fa"
+    genome.write_text(f">1\n{GENE}\n")
+    probe = GENE[100:110] + (GENE[111:126] if "D" in cigar else "T" + GENE[110:124])
+    hit = pd.Series({"flag": 0, "rname": "1", "pos": 101, "cigar": cigar, "seq": probe})
+    task = AlignProbeCandidates.separate()
     task.off_target_min_tm = 40
     assert task._is_significant_off_target(pysam.FastaFile(str(genome)), hit, 390, 10)
 
@@ -425,17 +469,50 @@ def test_tm_rescue_counts_a_stable_site_beside_the_own_one(tmp_path, first):
         assert task.filter_thermodynamic_off_targets(hits[:0], hits).empty
 
 
+_FULL = (101, "21M", True)
+
+
+@pytest.mark.parametrize("strand", ["+", "-"])
 @pytest.mark.parametrize("first", [0, 1])
-def test_clipped_hit_with_the_position_of_the_own_site_counts(tmp_path, first):
-    """SAM gives both hits position 101, but the clipped one starts 3 bases before it."""
-    for name, seq in (("target", GENE), ("probes", GENE[100:121])):
-        (tmp_path / f"{name}.fa").write_text(f">p\n{seq}\n")
-    hits = _sam(("p", 101, "21M", 256), ("p", 101, "3S18M", 256)).iloc[[first, 1 - first]]
-    task = copy.copy(AlignProbeCandidates())
+@pytest.mark.parametrize(
+    "deleted, rows",
+    [
+        # Beside the full alignment, no other one takes its place
+        *((0, [_FULL, (101, cigar, False)]) for cigar in (
+            "3S18M", "3H18M", "2H1S18M", "18M3S", "18M3H", "9M1I11M", "10M1D11M", "3S15M3S")),
+        (0, [_FULL, (104, "3S18M", False)]),
+        (0, [_FULL, (104, "3H18M", False)]),
+        (0, [(101, "9=1X11=", True), (104, "3H18M", False)]),
+        # A clipped alignment alone, and beside one that only has its position
+        (0, [(104, "3H18M", True), (104, "21M", False)]),
+        (0, [(104, "3S18M", True), (104, "18M3S", False)]),
+        (0, [(101, "18M3H", True), (98, "21M", False)]),
+        (0, [(104, "3S15M3S", True), (101, "9M1I11M", False)]),
+        # The target lacks a base of the genome: the gap is at the own place
+        (1, [(101, "10M1D11M", True), (101, "9M1I11M", False)]),
+        (1, [(101, "10M1D11M", False), (101, "21M", False)]),
+    ],
+)
+def test_shape_of_an_alignment_tells_its_place(tmp_path, strand, first, deleted, rows):
+    """Each row is POS, CIGAR and if it is the own site of a probe of bases 101 to 121."""
+    target = GENE[:110] + GENE[110 + deleted:]
+    genome, probe = GENE, target[100:121]
+    if strand == "-":  # the same picture, with a target that reads the other way
+        target, probe = revcomp(target), revcomp(probe)
+    (tmp_path / "target.fa").write_text(f">t\n{target}\n")
+    (tmp_path / "probes.fa").write_text(f">p\n{probe}\n")
+    tiles = _tiles_in(genome, target) if strand == "+" else _sam(*(
+        (name, at + 1, "24M", 16) for name, tile in tile_target(target).items()
+        for at in range(len(genome)) if genome.startswith(revcomp(tile), at)))
+    flag = 0 if strand == "+" else 16
+    hits = _sam(*(("p", pos, cigar, flag) for pos, cigar, _ in rows)).iloc[[first, 1 - first]]
+    task = AlignProbeCandidates.separate()
     task.fname_target, task.fname_fasta = str(tmp_path / "target.fa"), str(tmp_path / "probes.fa")
-    task.is_endogenous, task._all_hits = True, None
-    task._loci = find_loci(_tiles_in(GENE, GENE), GENE)
-    assert hits.loc[task._own_sites(hits), "cigar"].tolist() == ["21M"]
+    task.is_endogenous, task._loci = True, find_loci(tiles, target)
+    for frame in (hits, hits.reset_index(drop=True)):
+        is_own = task._own_sites(frame)
+        assert set(zip(frame.loc[is_own, "pos"], frame.loc[is_own, "cigar"])) == {
+            (pos, cigar) for pos, cigar, own in rows if own}
 
 
 @pytest.mark.parametrize("in_threads", [False, True])

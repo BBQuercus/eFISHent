@@ -21,7 +21,6 @@ import Bio.SeqIO
 import luigi
 import numpy as np
 import pandas as pd
-import pysam
 
 from . import util
 from .config import GeneralConfig, ProbeConfig
@@ -508,7 +507,7 @@ class TranscriptomeFiltering(luigi.Task):
     def _own_look_alike_hits(
         self, df_blast, look_alikes: list[str], target_ids: set[str], probe_seqs: dict[str, str]
     ) -> pd.Series:
-        """Mark the look-alike hits that lie at the probe's own place in the genome.
+        """Mark the look-alike hits that lie on the exon path of the target.
 
         A hit that the genome and the annotation do not settle is not marked.
         """
@@ -521,24 +520,14 @@ class TranscriptomeFiltering(luigi.Task):
         places = read_transcripts(
             [*look_alikes, *target_ids], GeneralConfig().reference_annotation
         )
-        loci = aligner.target_loci(target)
-        genome = os.path.abspath(GeneralConfig().reference_genome)
-        with tempfile.TemporaryDirectory() as folder:
-            index = genome + ".fai"
-            if not os.path.isfile(index):  # the folder of the genome can be read-only
-                index = os.path.join(folder, "genome.fai")
-                pysam.faidx(genome, "--fai-idx", index)
-            with pysam.FastaFile(genome, filepath_index=index) as sequence:
-                is_own = find_own_transcript_hits(
-                    df_blast[df_blast["sseqid"].isin(look_alikes)],
-                    probe_seqs,
-                    target,
-                    loci,
-                    transcripts={name: places.get(name) for name in look_alikes},
-                    named=[places[name] for name in target_ids if name in places],
-                    fetch=sequence.fetch,
-                )
-        return is_own.reindex(df_blast.index, fill_value=False)
+        return find_own_transcript_hits(
+            df_blast[df_blast["sseqid"].isin(look_alikes)],
+            probe_seqs,
+            target,
+            aligner.target_loci(target),
+            transcripts={name: places.get(name) for name in look_alikes},
+            named=[places[name] for name in target_ids if name in places],
+        ).reindex(df_blast.index, fill_value=False)
 
     def _settle_look_alikes(
         self, df_blast, is_self_hit: SelfHitMatcher, probe_seqs: dict[str, str]
