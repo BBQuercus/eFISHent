@@ -231,6 +231,17 @@ def test_analysis_counts_every_site_of_a_foreign_probe(world, aligner):
     assert table["off_targets"].to_dict() == {"sites0": 0, "sites1": 1, "sites2": 2}
 
 
+def test_one_chance_hit_does_not_make_a_gene_endogenous(world):
+    """A forgotten --is-endogenous False must not hide the site of a foreign probe."""
+    site = world.foreign[24:48]
+    world.plant(site)
+    world.run(
+        "--sequence-file", world.fasta("FOREIGN.fasta", {"FOREIGN": world.foreign}),
+        "--analyze-probeset", world.fasta("probes.fasta", {"site": revcomp(site)}),
+    )
+    assert pd.read_csv(world.path / "probes_analysis.csv")["off_targets"].tolist() == [1]
+
+
 def test_analysis_does_not_count_the_own_site(world):
     """A probe of a gene in the genome has its own site plus the planted ones."""
     mrna = splice(world.plus)

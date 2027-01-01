@@ -17,7 +17,14 @@ import pysam
 from . import constants, util
 from .basic_filtering import compute_off_target_tm
 from .config import GeneralConfig, ProbeConfig
-from .own_site import Anchor, find_gene, find_own_sites, tile_step, tile_target
+from .own_site import (
+    Anchor,
+    find_gene,
+    find_own_sites,
+    is_chance,
+    tile_step,
+    tile_target,
+)
 
 
 class GenomeOffTargetFilterMixin:
@@ -201,8 +208,8 @@ class GenomeOffTargetFilterMixin:
                     df_tiles = self._align(fasta, os.path.join(folder, "tiles.sam"))
                 if self.no_alternative_loci:
                     df_tiles = df_tiles[~df_tiles["rname"].str.contains("_alt")]
-                self._is_in_genome = not df_tiles.empty
                 self._gene = find_gene(df_tiles, tile_step(target))
+                self._is_in_genome = not df_tiles.empty and not is_chance(self._gene, len(tiles))
         if not self._is_in_genome:
             return pd.Series(False, index=df_sam.index)
         probes = {seq.id: str(seq.seq) for seq in Bio.SeqIO.parse(self.fname_fasta, "fasta")}

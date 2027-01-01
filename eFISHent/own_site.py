@@ -114,6 +114,16 @@ def find_gene(df_tiles: pd.DataFrame, step: int = TILE_LENGTH // 3) -> list[Anch
     return best
 
 
+def is_chance(gene: list[Anchor], n_tiles: int) -> bool:
+    """Check if the target is foreign: a large genome has one short piece of any sequence.
+
+    Tiles of one piece overlap each other. A target with few tiles can be a real one
+    whose other tiles cross exon junctions.
+    """
+    one_piece = bool(gene) and gene[-1].in_target - gene[0].in_target < TILE_LENGTH
+    return one_piece and n_tiles >= 10
+
+
 def _position_in_target(probe: str, target: str) -> tuple[int, bool] | None:
     """Where the probe lies on the target and if both have the same direction.
 
