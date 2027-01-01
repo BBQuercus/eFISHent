@@ -12,21 +12,28 @@
 | `--mask-repeats` with an Ensembl genome, `--off-target-min-tm` (also set by the `relaxed` preset), `--accessibility-scoring` | The option had no effect or used wrong positions | Design again |
 | Gene IDs with a dot inside (*S. pombe*, *C. elegans*) with a transcriptome or count table | Off-targets in a gene with a similar ID can be missing | Design again |
 | A design without a transcriptome, `--encode-count-table`, `--analyze-probeset` | A probe across an exon junction can have one off-target that was not counted | Design again, or analyse the probes |
+| A transcriptome, for a gene with a copy elsewhere in the genome | A transcript with the same sequence as most of the target was taken as the target, so its hits were not counted | Design again with `--reference-annotation` |
+| A design without a transcriptome with an Ensembl genome, if the report has no BLAST verification | The final genome check did not run, so probes with a second place in the genome can be left | Design again, or analyse the probes |
+| `--analyze-probeset` more than once in the same directory | The second run returned the table of the first one, also with other settings or another `--output-dir` | Analyse again |
 
-**Use a new `--output-dir`** for each of these runs: the same command in the same directory reuses the old files.
+**Use a new `--output-dir`** for each new design: the same command in the same directory reuses the old files. An analysis always runs again.
 
 Other designs can change by a few probes, see the trial below the list.
 
 ### Fixes
 - **Intron probes**: `--target-regions intron` took its positions from the plus strand of the genome, and after the sequence was already reversed. Probes could bind exons. Exons are now located by comparing the sequence with the reference genome, for genes on both strands, exons of all isoforms are left out (a retained intron stays an intron), and no probe bridges two introns. The input must be the unspliced gene. If the introns are unknown or there are none (spliced sequence such as an NCBI download, gene not in the annotation, single exon), the run stops with an error; before, it designed exon probes. `both` warns if the sequence is not recognised as an unspliced gene
 - **Off-target count of `--analyze-probeset`**: for a target that is not in the genome (`--is-endogenous False`) one real hit per probe was subtracted. Probes without any hit counted as one hit, and partial matches counted as full ones
-- **Probes across an exon junction** have no place of their own in the genome, but one hit was always taken as that place. The place of the target in the genome is now located, and only a hit there is the probe's own; all others count, in the design (without transcriptome), with `--off-target-min-tm`, in the expression filter and in `--analyze-probeset`. A target made of pieces (tag, fusion, circular RNA) keeps one own place per probe
-- **Foreign gene without `--is-endogenous False`**: in a large genome, chance hits made a gene such as EGFP look as if it were part of the genome, and one real off-target per probe was not counted
+- **Own place of a probe in the genome**: one hit per probe was always taken as the probe's own place. The target is now located in the genome, and only a hit that continues one of its exons is the probe's own. All others count: hits of a probe across an exon junction, also in a processed copy of the gene or in an intron, and hits of a probe that misses one of two equally good places of the target. This holds for the design without a transcriptome, `--off-target-min-tm`, the expression filter and `--analyze-probeset`. In doubt a hit counts, so a good probe can be lost. A target made of pieces (tag, fusion, circular RNA) keeps one own place per probe if the genome has at least 100 bases of each piece
+- **Foreign gene without `--is-endogenous False`**: short pieces in the genome made a gene such as EGFP look as if it were part of the genome, and one real off-target per probe was not counted. If the genome has less than half of the target, all hits count now and a warning says so
+- **Transcripts that look like the target**: a transcript that matches at least half of the probes perfectly was taken as the target, also if it belongs to another gene. It now needs exons at the same place in the annotation, otherwise it counts as an off-target. Without `--reference-annotation`, and if no transcript has the name of the target, it is still taken as the target, but a warning names it
+- **`--off-target-min-tm`** could bring back a probe whose off-target binds better than its own place. Its own place is now left out before the hits are counted
+- **Final genome check (BLAST)**: two sites less than 1,000 bases apart counted as one. If all hits of a design were on chromosomes with a number as name (`1`, `2`, as in Ensembl genomes), the check failed without a word and no probe was removed; if it does not run, the report now gives the reason
+- **`--analyze-probeset`**: the files go to `--output-dir`, and an old file no longer stands for a new analysis. A probe with very many hits could show 0 off-targets with `--aligner bowtie`; the new column `off_targets_lower_bound` marks counts that stop at 1,000 listed hits. `--no-alternative-loci` works here too
 - **Own place ignored by a filter**: if a repeat, pseudogene or intergenic filter removed the probe's own place from the hits, a real off-target was taken as the own place and not counted. With `--no-alternative-loci`, the final genome check still counted `_alt` copies and rejected all probes
 - **Genes without a name** (35,851 of the genes in the human Ensembl annotation): each of their transcripts counted as a separate gene in the off-target burden that ranks the candidates, so some probes were passed over for no reason. The burden of these genes now counts once
 - **Gene IDs with a dot inside** (`SPAC212.01c`): everything after the first dot was cut off as a version, so neighbouring genes were mixed up
-- **`--mask-repeats`** had no effect on genomes with a description after the chromosome name (all Ensembl files)
-- **"BLAST verification" in the report**: it was shown as passed when the check had not run (default settings with a transcriptome)
+- **`--mask-repeats`** had no effect on genomes with a description after the chromosome name (all Ensembl files), and the mask was shifted by one base
+- **"BLAST verification" in the report**: it was shown as passed when the check had not run (default settings with a transcriptome). The report now says that it did not run
 - **`--off-target-min-tm`**: the genome filter compared some hits with the wrong strand or a shifted position
 - **Probe spacing and similarity**: the swap to a probe with a better Tm ignored `--spacing` and `--sequence-similarity`, and the similarity filter could remove the wrong probe of a pair. `--optimization-method optimal` could select overlapping probes when a long candidate covers shorter ones
 - **Expression**: the expression filter counted the target's own place in the genome as an off-target, and tab-separated `.txt` count tables gave no expression risk in the report
@@ -36,17 +43,27 @@ Other designs can change by a few probes, see the trial below the list.
 - **`--update` on Debian and Ubuntu**: the installer runs with `bash`, `sh` could not run it
 - **Checksums for pre-built genomes**: `--genome` / `--download-genome` now check every downloaded file against the SHA256 in the genome's `metadata.json`. On a mismatch the download stops with an error and the bad files are deleted, so the next run downloads them again. A file without a checksum entry is kept with a warning. A supplemental `genome_<k>.jf` that fails its checksum is deleted and the index is built locally.
 
+### Known limits
+- A probe across an exon junction that has no hit in the genome at all is dropped during the alignment, as in earlier versions. Such probes are good ones; the set is smaller than it could be
+- bowtie2 lists 100 hits per probe in a design and 1,000 in an analysis. In the human genome, matches of a part of the probe fill this list, so an imperfect off-target can be missing in it. With a transcriptome, BLAST looks for off-targets on its own; without one, the final BLAST check finds those with at least 95 % identity over 80 % of the probe
+- The final genome check removes probes without filling the gap, except for `--is-endogenous False`
+- Exons shorter than about 30 bases can be too short to locate. Without a transcriptome, probes inside them can be lost
+
 ### Trial on 40 human genes
-Genes of the TrueProbes benchmark from 313 to 6,666 nt, `smfish` preset with transcriptome and annotation, v0.0.19 against v0.0.20:
+Genes of the TrueProbes benchmark from 313 to 6,666 nt, `smfish` preset with annotation. "Before" is the code on `main` after v0.0.19, not the v0.0.19 package itself.
 
-| | v0.0.19 | v0.0.20 |
+| | Before | v0.0.20 |
 |---|---|---|
-| Probes | 711 | 711 |
+| **With a transcriptome:** probes | 711 | 706 |
 | Pairs of probes with a gap below `--spacing` (2 nt) | 8 | 0 |
+| Probes with an off-target transcript | 5 | 0 |
+| **Without a transcriptome:** probes | 358 | 334 |
 
-15 genes keep the same set. In the other 25, 46 probes moved by a few bases or to a place nearby, and every change comes from the spacing rule or from the burden of genes without a name. `quality` is relative to the median Tm of the set, so it can change for the other probes of such a set, and so can `recommendation`.
+An off-target transcript is a transcript of another gene with at least 18 bases in a row of the binding site and at most one mismatch inside them, searched in all transcripts without an aligner. The trial says nothing about weaker matches or about unspliced RNA.
 
-Eight of these genes without a transcriptome: 154 candidates are no longer accepted, all of them across an exon junction; no candidate inside an exon was lost. The final sets have 98 probes before and 96 after. RAB5C has 11 → 8: one probe also bound on another chromosome, and the final genome check, which does not refill gaps, removed three of the probes chosen around it.
+**With a transcriptome**, 39 genes keep their number of probes; 15 of them keep the same set. In the other 24, 45 probes moved by a few bases or to a place nearby, because of the spacing rule or the burden of genes without a name. EIF2S3B has 16 → 11: the five lost probes also bind transcripts of EIF2S3, the gene it was copied from. `quality` is relative to the median Tm of the set, so it can change for the other probes of a changed set, and so can `recommendation`.
+
+**Without a transcriptome**, 761 candidates are no longer accepted. 751 lie across an exon junction, and their only hit in the genome is outside their own gene. The other 10 are good probes whose own place was not certain: 3 in an exon of NECAB2 with 25 bases, 7 in POTEM, which has close copies in the genome. 16 genes keep the same set. Most probes are lost in CYP11A1 (25 → 21) and RAB5C (11 → 8), and two each in PDE12, ACTA1, NOP53, ACTG1, ACTL6A, ITPKA and ACTR5. Of the 57 probes that left a set, 25 have such a hit, 2 (PDE12) were removed by the final genome check, which had not run before, and 30 made place for a different choice around them. The final genome check then removes probes without filling the gap. TM4SF1-AS1, ACTB and POTEM get no probes this way, before and after.
 
 ## v0.0.19
 

@@ -284,7 +284,7 @@ efishent \
 | G quadruplet | Count of G-quadruplet motifs per probe |
 | K-mer count | Maximum k-mer frequency in genome |
 | Free energy | Predicted secondary structure stability (deltaG) |
-| Off target count | Number of off-target binding sites per probe |
+| Off target count | Number of off-target binding sites per probe. In the CSV, `off_targets_lower_bound` is True if the aligner listed its maximum of 1,000 hits, so there can be more |
 | Binding affinity | Probe-to-probe similarity matrix (potential cross-hybridization) |
 | Gene coverage | Visual map of probe positions along the target sequence |
 

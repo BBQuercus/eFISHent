@@ -8,6 +8,7 @@ version = "0.0.20"
 description = "RNA FISH oligos/probes design tool."
 readme = "README.md"
 license = "MIT"
+license-files = ["license.txt"]
 requires-python = ">=3.10"
 authors = [
     { name = "Bastian Eichenberger", email = "bastian@eichenbergers.ch" }
